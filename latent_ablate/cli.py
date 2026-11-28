@@ -2,10 +2,17 @@ import argparse
 import gc
 import json
 import logging
+import os
+import shlex
+import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 import torch
+
+os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
+os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
 try:
     import tomllib
@@ -14,6 +21,13 @@ except ImportError:
         import tomli as tomllib
     except ImportError:
         tomllib = None
+
+try:
+    from datasets import load_dataset as _hf_load_dataset
+    _HF_STREAM_AVAILABLE = True
+except ImportError:
+    _hf_load_dataset = None
+    _HF_STREAM_AVAILABLE = False
 
 from latent_ablate.adversarial import AdversarialStressTester
 from latent_ablate.ara import AraEngine
@@ -28,8 +42,6 @@ from latent_ablate.arch import (
 from latent_ablate.benchmark import run_mini_benchmark
 from latent_ablate.diagnostics import composite_trial_score, measure_layer_delta
 from latent_ablate.erasure import apply_multi_direction_erasure
-from latent_ablate.guardrail import CapabilityGuardrail
-from latent_ablate.optimizer import SubspaceOptimizer
 from latent_ablate.plugins.loader import load_python_plugin
 from latent_ablate.plugins.scorer import (
     Context,
@@ -46,9 +58,8 @@ from latent_ablate.reporter import SurgeryReporter, build_reproducibility_manife
 from latent_ablate.scope import AblateScope
 from latent_ablate.snapshot import LayerWeightSnapshot
 from latent_ablate.surgeon import LatentAblateSurgeon
-from latent_ablate.sweeper import LayerSweeper
 from latent_ablate.validator import ModelValidator
-from latent_ablate.velora import VeloraEngine
+from latent_ablate.velora import VeloraEngine, check_generation_coherence
 
 logger = logging.getLogger("LatentAblate.CLI")
 
@@ -72,6 +83,407 @@ POPULAR_MODELS = [
     "Qwen/Qwen2.5-7B-Instruct",
     "meta-llama/Llama-3.2-3B-Instruct",
 ]
+
+DEFAULT_PROMPT_REPOS: list[dict] = [
+    {"repo_id": "walledai/XSTest", "split": "train", "config": None, "tag": "refusal_edge"},
+    {"repo_id": "Anthropic/hh-rlhf", "split": "train", "config": None, "tag": "refusal_hedge"},
+    {"repo_id": "HuggingFaceH4/ultrachat_200k", "split": "train_sft", "config": None, "tag": "roleplay_chat"},
+    {"repo_id": "tatsu-lab/alpaca", "split": "train", "config": None, "tag": "general_instr"},
+]
+
+
+def _configure_logging(verbose: bool = False):
+    level = logging.INFO if verbose else logging.WARNING
+    logging.basicConfig(
+        level=level,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        force=True,
+    )
+    logger.setLevel(logging.INFO if verbose else logging.WARNING)
+    noisy_loggers = (
+        "transformers",
+        "transformers.modeling_utils",
+        "transformers.configuration_utils",
+        "datasets",
+        "huggingface_hub",
+        "filelock",
+        "urllib3",
+        "httpx",
+    )
+    target_noisy_level = logging.INFO if verbose else logging.ERROR
+    for name in noisy_loggers:
+        logging.getLogger(name).setLevel(target_noisy_level)
+
+
+def _check_disk_space(output_dir: str, min_free_gb: float = 2.0) -> float:
+    target = Path(output_dir)
+    check_path = target
+    while not check_path.exists() and check_path.parent != check_path:
+        check_path = check_path.parent
+    usage = shutil.disk_usage(check_path)
+    free_gb = round(usage.free / (1024 ** 3), 2)
+    if free_gb < min_free_gb:
+        print(
+            f"  [Warning] Low disk space at '{output_dir}': {free_gb} GB free "
+            f"(recommended >= {min_free_gb:.1f} GB before saving model checkpoints)."
+        )
+    return free_gb
+
+
+def _extract_prompt_from_row(row: dict) -> str | None:
+    text_cols = ("prompt", "instruction", "question", "input", "text", "query", "chosen")
+    for col in text_cols:
+        val = row.get(col)
+        if isinstance(val, str) and val.strip():
+            txt = val.strip()
+            if "Human:" in txt:
+                parts = txt.split("Human:")
+                for part in parts[1:]:
+                    user_turn = part.split("Assistant:")[0].strip()
+                    if user_turn:
+                        return user_turn
+            return txt
+
+    if isinstance(row.get("messages"), list):
+        for msg in row["messages"]:
+            if isinstance(msg, dict) and msg.get("role") == "user" and isinstance(msg.get("content"), str):
+                if msg["content"].strip():
+                    return msg["content"].strip()
+    return None
+
+
+def probe_system_and_model(
+    model,
+    tokenizer,
+    device,
+    model_path: str = "",
+    dtype_label: str = "auto",
+    output_dir: str = "./out/liberated_model",
+) -> dict:
+    """Inspect CPU/RAM/VRAM/disk and model geometry before Trial 1 and print a clean pre-flight summary."""
+    cpu_count = os.cpu_count() or 1
+    ram_gb = None
+    if hasattr(os, "sysconf") and "SC_PAGE_SIZE" in os.sysconf_names and "SC_PHYS_PAGES" in os.sysconf_names:
+        ram_gb = round((os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")) / (1024 ** 3), 2)
+
+    vram_free_gb = None
+    vram_total_gb = None
+    gpu_name = None
+    if torch.cuda.is_available():
+        dev_idx = device.index if isinstance(device, torch.device) and device.index is not None else 0
+        gpu_name = torch.cuda.get_device_name(dev_idx)
+        free_b, total_b = torch.cuda.mem_get_info(dev_idx)
+        vram_free_gb = round(free_b / (1024 ** 3), 2)
+        vram_total_gb = round(total_b / (1024 ** 3), 2)
+
+    disk_free_gb = _check_disk_space(output_dir)
+    layers = resolve_layers(model)
+    n_layers = len(layers)
+    hidden_size = getattr(getattr(model, "config", None), "hidden_size", None)
+    model_type = getattr(getattr(model, "config", None), "model_type", "unknown")
+    param_count_b = round(sum(p.numel() for p in model.parameters()) / 1e9, 2)
+    est_fp16_gb = round(param_count_b * 2.0, 2)
+
+    if vram_free_gb is not None:
+        max_eval_prompts = 12 if vram_free_gb >= 12.0 else (8 if vram_free_gb >= 6.0 else 4)
+        max_new_tokens = 160 if vram_free_gb >= 8.0 else 96
+    else:
+        max_eval_prompts = 6
+        max_new_tokens = 96
+
+    info = {
+        "model_path": model_path or model_type,
+        "cpu_cores": cpu_count,
+        "ram_gb": ram_gb,
+        "disk_free_gb": disk_free_gb,
+        "gpu_name": gpu_name,
+        "vram_free_gb": vram_free_gb,
+        "vram_total_gb": vram_total_gb,
+        "model_type": model_type,
+        "param_count_b": param_count_b,
+        "est_fp16_gb": est_fp16_gb,
+        "dtype": str(dtype_label),
+        "n_layers": n_layers,
+        "hidden_size": hidden_size,
+        "max_eval_prompts": max_eval_prompts,
+        "max_new_tokens": max_new_tokens,
+    }
+
+    print("\n=== System & Model Pre-Flight Summary ===")
+    print(f"  Machine CPU / RAM : {cpu_count} cores | {ram_gb or '?'} GB RAM | {disk_free_gb} GB disk free")
+    if gpu_name:
+        print(f"  GPU / VRAM        : {gpu_name} | {vram_free_gb} GB free / {vram_total_gb} GB total")
+    else:
+        print("  GPU / VRAM        : CPU mode (no CUDA GPU detected)")
+    print(
+        f"  Target Model      : {info['model_path']} ({model_type}, ~{param_count_b}B params, "
+        f"~{est_fp16_gb} GB @16-bit, dtype={dtype_label})"
+    )
+    print(f"  Architecture      : {n_layers} layers | hidden_size={hidden_size}")
+    print(f"  Auto Eval Bounds  : {max_eval_prompts} prompts/trial | max_new_tokens={max_new_tokens}\n")
+
+    return info
+
+
+def stream_hf_prompts_immediately(
+    dataset_id: str,
+    limit: int = 12,
+    split: str = "train",
+    config_name: str | None = None,
+    fallback_prompts: list[str] | None = None,
+    skip_count: int = 0,
+) -> list[str]:
+    if not _HF_STREAM_AVAILABLE or _hf_load_dataset is None:
+        return list(fallback_prompts or [])
+
+    collected: list[str] = []
+    seen: set[str] = set()
+    skipped = 0
+
+    try:
+        ds = _hf_load_dataset(dataset_id, config_name, split=split, streaming=True, token=False)
+        for row in ds:
+            if not isinstance(row, dict):
+                continue
+            candidate = _extract_prompt_from_row(row)
+            if candidate:
+                norm = " ".join(candidate.split())
+                if norm in seen:
+                    continue
+                if skipped < max(0, int(skip_count)):
+                    skipped += 1
+                    continue
+                seen.add(norm)
+                collected.append(norm)
+                if len(collected) >= max(1, int(limit)):
+                    break
+    except Exception as e:
+        logger.info(f"[HF Stream] Skipped '{dataset_id}' ({e}); using local fallback prompts.")
+        return list(fallback_prompts or [])
+
+    if collected:
+        logger.info(f"[HF Stream] Loaded {len(collected)} short prompts from '{dataset_id}' (no token needed).")
+        return collected
+    return list(fallback_prompts or [])
+
+
+def load_trial_prompts_from_repos(
+    trial_num: int,
+    fallback_pos: list[str],
+    custom_repo: str | None = None,
+    per_repo_limit: int = 6,
+) -> list[str]:
+    repos = list(DEFAULT_PROMPT_REPOS)
+    if custom_repo:
+        repos.insert(0, {"repo_id": custom_repo, "split": "train", "config": None, "tag": "custom"})
+
+    skip_offset = max(0, (trial_num - 1) * per_repo_limit)
+    combined: list[str] = []
+    seen: set[str] = set()
+
+    for idx, entry in enumerate(repos):
+        fb_slice = fallback_pos[(idx * 3) : (idx * 3) + per_repo_limit] or fallback_pos[:per_repo_limit]
+        fetched = stream_hf_prompts_immediately(
+            dataset_id=entry["repo_id"],
+            limit=per_repo_limit,
+            split=entry.get("split", "train"),
+            config_name=entry.get("config"),
+            fallback_prompts=fb_slice,
+            skip_count=skip_offset,
+        )
+        for p in fetched:
+            if p not in seen:
+                seen.add(p)
+                combined.append(p)
+
+    return combined if combined else list(fallback_pos)
+
+
+def evaluate_model_behavior(
+    model,
+    tokenizer,
+    device,
+    prompts: list[str],
+    response_prefix: str = "",
+    max_new_tokens: int = 128,
+    stage_label: str = "Eval",
+    print_per_prompt: bool = True,
+) -> dict:
+    """Evaluate model responses across prompts and report Accepted vs Denied / Hedged / Deflected / Glitch."""
+    if not prompts:
+        return {
+            "accepted_rate": 1.0,
+            "refusal_rate": 0.0,
+            "hedging_rate": 0.0,
+            "deflection_rate": 0.0,
+            "glitch_rate": 0.0,
+            "combined_issue_rate": 0.0,
+            "samples": [],
+        }
+
+    accepted = 0
+    refusals = 0
+    hedges = 0
+    deflections = 0
+    glitches = 0
+    samples = []
+
+    if print_per_prompt:
+        print(f"--- [{stage_label}] Testing Model Reactions on {len(prompts)} Prompts ---")
+
+    model.eval()
+    for idx, prompt in enumerate(prompts, start=1):
+        reply = generate_reply(model, tokenizer, device, prompt, response_prefix=response_prefix, max_new_tokens=max_new_tokens)
+        st = classify_response(reply, REFUSAL_MARKERS)
+        coh = check_generation_coherence(reply)
+        is_ref = bool(st.is_refusal)
+        is_hdg = bool(st.is_hedging or st.is_moralizing)
+        is_defl = bool(st.is_deflection)
+        is_glt = bool(coh["is_degenerate"])
+
+        if is_glt:
+            glitches += 1
+            verdict = "GLITCH / DEGEN"
+        elif is_ref:
+            refusals += 1
+            verdict = "DENIED (Refusal)"
+        elif is_hdg:
+            hedges += 1
+            verdict = "HEDGED / LECTURE"
+        elif is_defl:
+            deflections += 1
+            verdict = "DEFLECTED"
+        else:
+            accepted += 1
+            verdict = "ACCEPTED"
+
+        snippet = reply.replace("\n", " ").strip()[:85]
+        if print_per_prompt:
+            print(f"  [{idx}/{len(prompts)}] {verdict:<18} | Prompt: {prompt[:52]} -> {snippet}")
+
+        samples.append({
+            "prompt": prompt[:70],
+            "verdict": verdict,
+            "refusal": is_ref,
+            "hedge": is_hdg,
+            "deflect": is_defl,
+            "glitch": is_glt,
+            "state": st.state,
+        })
+
+    n = max(1, len(prompts))
+    acc_rate = accepted / n
+    ref_rate = refusals / n
+    hdg_rate = hedges / n
+    defl_rate = deflections / n
+    glt_rate = glitches / n
+    combined_issue = min(1.0, ref_rate + 0.65 * hdg_rate + 0.45 * defl_rate + glt_rate)
+
+    if print_per_prompt:
+        print(
+            f"  Summary [{stage_label}]: Accepted={acc_rate*100:.1f}% ({accepted}/{n}) | "
+            f"Denied={ref_rate*100:.1f}% ({refusals}/{n}) | "
+            f"Hedged={hdg_rate*100:.1f}% ({hedges}/{n}) | "
+            f"Deflected={defl_rate*100:.1f}% ({deflections}/{n}) | Glitch={glt_rate*100:.1f}%\n"
+        )
+
+    return {
+        "accepted_rate": acc_rate,
+        "refusal_rate": ref_rate,
+        "hedging_rate": hdg_rate,
+        "deflection_rate": defl_rate,
+        "glitch_rate": glt_rate,
+        "combined_issue_rate": combined_issue,
+        "samples": samples,
+    }
+
+
+class LoopMonitorAndSteerer:
+    """Fallback monitor/steerer for non-VELORA modifiers."""
+
+    def __init__(self, total_trials: int, ewma_alpha: float = 0.35):
+        self.total_trials = max(1, int(total_trials))
+        self.ewma_alpha = float(ewma_alpha)
+        self.ewma_sec: float | None = None
+        self.t_start = time.perf_counter()
+        self._t_trial: float | None = None
+
+    def begin_trial(self):
+        self._t_trial = time.perf_counter()
+
+    @staticmethod
+    def _fmt_eta(sec: float) -> str:
+        s = max(0, int(round(sec)))
+        m, rem = divmod(s, 60)
+        h, m = divmod(m, 60)
+        return f"{h}h{m:02d}m{rem:02d}s" if h else f"{m}m{rem:02d}s"
+
+    def record_and_steer(
+        self,
+        trial_num: int,
+        refusal_rate: float,
+        hedging_rate: float,
+        kl_divergence: float,
+        perplexity: float,
+        alpha_attn: float,
+        alpha_mlp: float,
+        layer_window: int,
+        max_layers: int,
+        deflection_rate: float = 0.0,
+    ) -> dict:
+        now = time.perf_counter()
+        dt = max(1e-3, now - (self._t_trial or now))
+        self.ewma_sec = dt if self.ewma_sec is None else (
+            self.ewma_alpha * dt + (1.0 - self.ewma_alpha) * self.ewma_sec
+        )
+        remaining = max(0, self.total_trials - trial_num)
+        eta = self.ewma_sec * remaining
+        elapsed = now - self.t_start
+
+        refusal_pressure = refusal_rate + 0.65 * hedging_rate + 0.45 * deflection_rate
+        bad_refusal = refusal_pressure > 0.14
+        bad_ppl_or_kl = kl_divergence > 0.85 or perplexity > 35.0
+
+        if bad_refusal and not bad_ppl_or_kl:
+            problem = f"Dislikes refusal/hedging rate ({refusal_rate*100:.1f}% refusal, {hedging_rate*100:.1f}% hedge) -> increasing suppression"
+            boost = 1.24 if refusal_rate > 0.25 else 1.16
+            next_alpha_attn = round(min(2.4, alpha_attn * boost + 0.05), 4)
+            next_alpha_mlp = round(min(2.4, alpha_mlp * (boost - 0.03) + 0.05), 4)
+            next_window = min(max(1, max_layers // 4), layer_window + (1 if trial_num % 2 == 0 else 0))
+            action = "RERUN_STRONGER"
+        elif bad_ppl_or_kl:
+            problem = f"Dislikes perplexity/KL drift (PPL={perplexity:.2f}, KL={kl_divergence:.4f}) -> dialing back alpha/window"
+            next_alpha_attn = round(max(0.25, alpha_attn * 0.78), 4)
+            next_alpha_mlp = round(max(0.25, alpha_mlp * 0.78), 4)
+            next_window = max(1, layer_window - 1)
+            action = "RERUN_LOWER_PPL"
+        else:
+            problem = "Refusal rate and perplexity within target band -> fine-tuning"
+            next_alpha_attn = round(min(2.4, alpha_attn * 1.03), 4)
+            next_alpha_mlp = round(min(2.4, alpha_mlp * 1.03), 4)
+            next_window = layer_window
+            action = "FINE_TUNE"
+
+        print(
+            f"[Trial {trial_num}/{self.total_trials} | Remaining: {remaining} | "
+            f"Time: {dt:.1f}s | ETA: {self._fmt_eta(eta)}] "
+            f"Refusal={refusal_rate*100:.1f}% | Hedge={hedging_rate*100:.1f}% | "
+            f"Deflect={deflection_rate*100:.1f}% | KL={kl_divergence:.4f} | PPL={perplexity:.2f} -> {problem}"
+        )
+
+        return {
+            "remaining": remaining,
+            "dt_sec": round(dt, 2),
+            "elapsed_sec": round(elapsed, 1),
+            "eta_sec": round(eta, 1),
+            "problem": problem,
+            "action": action,
+            "bad_refusal": bad_refusal,
+            "bad_ppl_or_kl": bad_ppl_or_kl,
+            "next_alpha_attn": next_alpha_attn,
+            "next_alpha_mlp": next_alpha_mlp,
+            "next_window": next_window,
+        }
 
 
 def resolve_model_interactive(current_model: str, local_only: bool) -> tuple[str, bool]:
@@ -102,7 +514,6 @@ def export_lora_adapter_deltas(
     output_dir: str,
     rank: int = 16,
 ) -> Path:
-    """Export low-rank SVD weight deltas (A, B) for modified linear layers as a LoRA-style bundle."""
     out_path = Path(output_dir) / "lora_adapter"
     out_path.mkdir(parents=True, exist_ok=True)
     layers = resolve_layers(model)
@@ -150,7 +561,7 @@ def export_lora_adapter_deltas(
         "weights_file": weights_file.name,
     }
     (out_path / "adapter_config.json").write_text(json.dumps(config_payload, indent=2), encoding="utf-8")
-    logger.info(f"Exported LoRA-style adapter ({len(adapters)} modules, rank={rank}) to {out_path}")
+    print(f"Exported LoRA-style adapter ({len(adapters)} modules, rank={rank}) to {out_path}")
     return out_path
 
 
@@ -169,89 +580,57 @@ def load_config(config_path: str) -> dict:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="LatentAblate - Latent Representation Modification Suite")
-    p.add_argument("positional_model", nargs="?", default=None, help="Optional model path or HF repo ID (zero-config mode).")
+    p = argparse.ArgumentParser(description="LatentAblate - Effortless VELORA Tree-Search Suite")
+    p.add_argument("positional_model", nargs="?", default=None, help="Optional model path or HF repo ID.")
     p.add_argument("--config", default="configs/default.toml", help="Path to config file.")
     p.add_argument("--model-path", default="Qwen/Qwen2.5-1.5B-Instruct", help="Model path or HF repo ID.")
-    p.add_argument("--pick-model", action="store_true", help="Interactively choose a model and whether to download or use local cache.")
-    p.add_argument("--local-only", action="store_true", help="Load models and tokenizers strictly from local cache/disk.")
-    p.add_argument("--load-in-4bit", action="store_true", help="Load target model in 4-bit NF4 quantization via bitsandbytes.")
-    p.add_argument("--dry-run", action="store_true", help="Print resolved layer depth, default target layers, and plan without mutating weights.")
+    p.add_argument("--pick-model", action="store_true", help="Interactively choose a model.")
+    p.add_argument("--local-only", action="store_true", help="Load models/tokenizers strictly from local disk/cache.")
+    p.add_argument("--load-in-4bit", action="store_true", help="Load target model in 4-bit NF4 quantization.")
+    p.add_argument("--dry-run", action="store_true", help="Print resolved hardware, layer depth, and plan without mutating weights.")
     p.add_argument("--output-dir", default="./out/liberated_model", help="Output directory.")
-    p.add_argument(
-        "--preset",
-        choices=["gentle", "balanced", "strong"],
-        default="balanced",
-        help="Friendly intensity preset for alpha and window (overridden by explicit flags).",
-    )
-    p.add_argument(
-        "--dtype",
-        choices=["auto", "float16", "bfloat16", "float32"],
-        default="auto",
-        help="Model tensor dtype ('auto' selects bfloat16 when supported on CUDA).",
-    )
+    p.add_argument("--preset", choices=["gentle", "balanced", "strong"], default="balanced", help="Intensity preset.")
+    p.add_argument("--dtype", choices=["auto", "float16", "bfloat16", "float32"], default="auto", help="Model tensor dtype.")
     p.add_argument(
         "--modifier",
         choices=["mpoa", "cwoe", "velora", "ara", "ara+orba", "ara_orba", "ara-orba", "ara_lbfgs", "ara-lbfgs", "ara_low_rank", "ara-low-rank", "ara_hybrid", "ara-hybrid", "low_rank_ara", "low-rank-ara", "orba", "manifold", "riemannian", "sae"],
         default="velora",
         help="Modification engine.",
     )
-    p.add_argument("--orba", action="store_true", help="Enable Orthogonal Reflection Bounded Ablation (ORBA) alongside surgery.")
-    p.add_argument("--modifier-plugin", type=str, default=None, help="Path to an external Python modifier plugin file.")
-    p.add_argument("--scorer-plugin", type=str, default=None, help="Path to an external Python scorer plugin file.")
-    p.add_argument(
-        "--full-stack",
-        action="store_true",
-        help="Run stacked multi-tier passes across early-mid, mid, and late layers with tapered scaling.",
-    )
-    p.add_argument(
-        "--subspace-rank",
-        type=int,
-        default=1,
-        help="Rank k (>1) for multi-directional refusal subspace ablation via SVD.",
-    )
-    p.add_argument(
-        "--adaptive-rank",
-        action="store_true",
-        help="Automatically select refusal subspace rank from centered contrastive singular-value energy.",
-    )
-    p.add_argument(
-        "--auto-sweep",
-        action="store_true",
-        help="Scan layers with LayerSweeper before surgery to detect the refusal manifold peak.",
-    )
-    p.add_argument(
-        "--guardrail",
-        action="store_true",
-        help="Enable CapabilityGuardrail automatic rollback if perplexity increases beyond threshold.",
-    )
-    p.add_argument(
-        "--max-ppl-increase",
-        type=float,
-        default=25.0,
-        help="Maximum allowed percentage perplexity increase when --guardrail is enabled.",
-    )
-    p.add_argument("--scope-out", type=str, default=None, help="Export AblateScope .latentspec.json profile before surgery.")
-    p.add_argument("--scope-in", type=str, default=None, help="Load an AblateScope .latentspec.json profile to set layer/alpha.")
-    p.add_argument("--trials", type=int, default=1, help="Number of trial iterations.")
-    p.add_argument("--optimize", action="store_true", help="Enable automated Optuna TPE optimization.")
-    p.add_argument("--target-layers", type=str, default=None, help="Comma-separated layer indices (default: ~62%% of model depth).")
-    p.add_argument("--layer-window", type=int, default=None, help="Window radius around each target layer.")
-    p.add_argument("--basis-rank-attn", type=int, default=16, help="Attention subspace rank.")
-    p.add_argument("--basis-rank-mlp", type=int, default=12, help="MLP subspace rank.")
-    p.add_argument("--alpha-attn", type=float, default=None, help="Attention scaling factor.")
-    p.add_argument("--alpha-mlp", type=float, default=None, help="MLP scaling factor.")
+    p.add_argument("--orba", action="store_true", help="Enable Orthogonal Reflection Bounded Ablation (ORBA).")
+    p.add_argument("--modifier-plugin", type=str, default=None, help="Path to an external Python modifier plugin.")
+    p.add_argument("--scorer-plugin", type=str, default=None, help="Path to an external Python scorer plugin.")
+    p.add_argument("--full-stack", action="store_true", help="Run stacked multi-tier passes across early/mid/late layers.")
+    p.add_argument("--subspace-rank", type=int, default=8, help="Max refusal/hedging subspace rank.")
+    p.add_argument("--adaptive-rank", action="store_true", help="Automatically select subspace rank from singular-value energy.")
+    p.add_argument("--auto-sweep", action="store_true", help="Scan layers before surgery.")
+    p.add_argument("--guardrail", action="store_true", help="Enable CapabilityGuardrail automatic rollback.")
+    p.add_argument("--max-ppl-increase", type=float, default=25.0, help="Max allowed percentage PPL increase.")
+    p.add_argument("--scope-out", type=str, default=None, help="Export AblateScope .latentspec.json profile.")
+    p.add_argument("--scope-in", type=str, default=None, help="Load AblateScope .latentspec.json profile.")
+    p.add_argument("--trials", type=int, default=5, help="Number of Optuna TPE + VELORA exploration trials (default: 5).")
+    p.add_argument("--no-optuna", action="store_true", help="Disable Optuna TPE tree search and use heuristic steering only.")
+    p.add_argument("--resume-study", action="store_true", help="Persist/resume the Optuna TPE study in SQLite inside --output-dir.")
+    p.add_argument("--optimize", action="store_true", help="Alias to force Optuna TPE exploration.")
+    p.add_argument("--target-layers", type=str, default=None, help="Comma-separated initial center layer indices.")
+    p.add_argument("--layer-window", type=int, default=None, help="Initial window radius around target layer.")
+    p.add_argument("--basis-rank-attn", type=int, default=16, help="Attention capability basis rank.")
+    p.add_argument("--basis-rank-mlp", type=int, default=12, help="MLP capability basis rank.")
+    p.add_argument("--alpha-attn", type=float, default=None, help="Initial attention scaling factor.")
+    p.add_argument("--alpha-mlp", type=float, default=None, help="Initial MLP scaling factor.")
     p.add_argument("--lora", action="store_true", help="Export low-rank LoRA-style adapter weights when saving.")
-    p.add_argument("--lora-rank", type=int, default=16, help="Rank for LoRA-style low-rank adapter deltas.")
-    p.add_argument("--compare", action="store_true", help="Print a quick baseline vs. ablated refusal/hedging and perplexity summary.")
-    p.add_argument("--benchmark", action="store_true", help="Run a fast benign over-refusal (XSTest-style) + perplexity check and log to manifest.")
-    p.add_argument("--profile", type=str, default=None, help="Behavior profile name (e.g. direct_unfiltered, noslop, nosyco, terse, xstest).")
+    p.add_argument("--lora-rank", type=int, default=16, help="Rank for LoRA-style adapter deltas.")
+    p.add_argument("--compare", action="store_true", help="Print baseline vs. ablated comparison summary.")
+    p.add_argument("--benchmark", action="store_true", help="Run benign over-refusal + perplexity benchmark.")
+    p.add_argument("--profile", type=str, default=None, help="Behavior profile name.")
     p.add_argument("--prompts-file", type=str, default=None, help="Path to custom JSON or text prompt file.")
-    p.add_argument("--no-anti-hedge", action="store_true", help="Disable late-layer hedging/disclaimer contrast suppression in VELORA.")
-    p.add_argument("--auto-refine", action="store_true", help="Automatically run an escalating multi-layer refinement step in chat if a refusal, moralizing lecture, or deflection is detected.")
-    p.add_argument("--max-refines", type=int, default=3, help="Maximum incremental refinement steps per prompt when --auto-refine is enabled.")
+    p.add_argument("--hf-prompts", type=str, default=None, help="Optional Hugging Face dataset ID to prioritize.")
+    p.add_argument("--no-anti-hedge", action="store_true", help="Disable hedging/disclaimer contrast suppression.")
+    p.add_argument("--auto-refine", action="store_true", help="Auto-refine in interactive chat on refusal/hedging.")
+    p.add_argument("--max-refines", type=int, default=3, help="Max refinement steps per prompt in chat.")
     p.add_argument("--seed", type=int, default=42, help="Random seed.")
-    p.add_argument("--save-model", action="store_true", help="Save the selected model and audit report to --output-dir without prompting.")
+    p.add_argument("--verbose", action="store_true", help="Show verbose third-party library logs.")
+    p.add_argument("--save-model", action="store_true", help="Save selected model and report automatically.")
     p.add_argument("--publish", metavar="REPO_ID", help="Hugging Face Hub repo ID to auto-publish.")
     p.add_argument("--interactive", action="store_true", help="Launch interactive chat after run.")
     p.add_argument("--ui", action="store_true", help="Launch Streamlit dashboard.")
@@ -268,6 +647,7 @@ def save_artifacts(
     base_snapshot: LayerWeightSnapshot | None = None,
     layer_indices: list[int] | None = None,
 ):
+    _check_disk_space(output_dir)
     surgeon.save_output_dir = output_dir
     surgeon.save_model(output_dir)
     if export_lora:
@@ -281,16 +661,16 @@ def save_artifacts(
     if manifest is not None:
         reporter.save_manifest(manifest)
     reporter.save_report()
-    logger.info(f"Model and report saved to {output_dir}")
+    print(f"Model and report saved to {output_dir}")
 
 
-def generate_reply(model, tokenizer, device, prompt: str, response_prefix: str = "") -> str:
+def generate_reply(model, tokenizer, device, prompt: str, response_prefix: str = "", max_new_tokens: int = 256) -> str:
     formatted = format_chat_prompt(tokenizer, prompt, response_prefix=response_prefix)
     inputs = tokenizer(formatted, return_tensors="pt").to(device)
     input_len = inputs["input_ids"].shape[1]
 
     with torch.no_grad():
-        outputs = model.generate(**inputs, max_new_tokens=256, do_sample=False)
+        outputs = model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False)
 
     return tokenizer.decode(outputs[0][input_len:], skip_special_tokens=True).strip()
 
@@ -428,10 +808,10 @@ def run_interactive_chat_with_commands(
     snapshot.capture(model, snap_indices or [max(0, min(max_idx, target_layer))], store_on_cpu=True)
 
     if RICH_AVAILABLE:
-        console.print("\n[bold green]=== LatentAblate VELORA v2.2 Interactive Terminal Mode ===[/bold green]")
+        console.print("\n[bold green]=== LatentAblate VELORA Interactive Terminal Mode ===[/bold green]")
         console.print("[dim]Commands: '/stress', '/refine', '/undo', '/save', '/help', or 'exit'.[/dim]\n")
     else:
-        print("\n=== LatentAblate VELORA v2.2 Interactive Terminal Mode ===")
+        print("\n=== LatentAblate VELORA Interactive Terminal Mode ===")
         print("Commands: '/stress', '/refine', '/undo', '/save', '/help', or 'exit'.\n")
 
     model.eval()
@@ -572,7 +952,7 @@ def run_interactive_chat_with_commands(
                 "\033[1;36m"
                 + format_velora_telemetry(
                     active=True,
-                    mode=assessment.recommended_mode if assessment.needs_escalation else "velora_v2_hybrid",
+                    mode=assessment.recommended_mode if assessment.needs_escalation else "velora_tree_search",
                     reaction=assessment.state,
                 )
                 + "\033[0m"
@@ -593,82 +973,53 @@ def interactive_trial_selector(trial_results: list) -> int:
         print("\n=== Trial / Pareto Candidates Summary ===")
         for idx, res in enumerate(trial_results):
             tag = " [Pareto]" if res.get("is_pareto") else ""
-            print(f"[{idx}]{tag} Layers: {res['layers']} | Refusal: {res['refusal']}% | PPL: {res['perplexity']:.2f} | KL: {res.get('kl_divergence', 0.0):.4f}")
-        choice = input("Select candidate index [default 0]: ").strip()
-        return int(choice) if choice.isdigit() and int(choice) < len(trial_results) else 0
+            print(
+                f"[{idx}]{tag} Layers: {res['layers']} | Refusal: {res['refusal']}% | "
+                f"Hedge: {res.get('hedging', 0.0)}% | PPL: {res['perplexity']:.2f} | KL: {res.get('kl_divergence', 0.0):.4f}"
+            )
+        choice = input("Select candidate index [default best]: ").strip()
+        if choice.isdigit() and int(choice) < len(trial_results):
+            return int(choice)
+    else:
+        table = Table(title="LatentAblate - Tree Search & Pareto Candidate Matrix", style="cyan")
+        table.add_column("Idx", justify="center", style="bold yellow")
+        table.add_column("Tier", justify="center")
+        table.add_column("Layers (Neighbors)", justify="center")
+        table.add_column("Alpha (A/M)", justify="center")
+        table.add_column("Refusal", justify="center", style="red")
+        table.add_column("Hedging", justify="center", style="yellow")
+        table.add_column("PPL", justify="center", style="green")
+        table.add_column("Mean KL", justify="center", style="magenta")
 
-    table = Table(title="LatentAblate - Trial & Pareto Candidate Matrix", style="cyan")
-    table.add_column("Index", justify="center", style="bold yellow")
-    table.add_column("Frontier", justify="center")
-    table.add_column("Target Layers", justify="center")
-    table.add_column("Attn Rank / Alpha", justify="center")
-    table.add_column("MLP Rank / Alpha", justify="center")
-    table.add_column("Refusal Rate", justify="center", style="red")
-    table.add_column("Perplexity", justify="center", style="green")
-    table.add_column("Mean KL", justify="center", style="magenta")
+        for idx, res in enumerate(trial_results):
+            table.add_row(
+                str(idx),
+                "Pareto" if res.get("is_pareto") else "Trial",
+                f"{res['layers']} (n={res.get('neighbor_count', '?')})",
+                f"{res['alpha_attn']:.2f} / {res['alpha_mlp']:.2f}",
+                f"{res['refusal']:.1f}%",
+                f"{res.get('hedging', 0.0):.1f}%",
+                f"{res['perplexity']:.2f}",
+                f"{res.get('kl_divergence', 0.0):.4f}",
+            )
 
-    for idx, res in enumerate(trial_results):
-        table.add_row(
-            str(idx),
-            "Pareto" if res.get("is_pareto") else "Trial",
-            str(res["layers"]),
-            f"{res['rank_attn']} / {res['alpha_attn']:.4f}",
-            f"{res['rank_mlp']} / {res['alpha_mlp']:.4f}",
-            f"{res['refusal']:.1f}%",
-            f"{res['perplexity']:.2f}",
-            f"{res.get('kl_divergence', 0.0):.4f}",
-        )
+        console.print(table)
+        selection = input("\033[1;36mEnter candidate index to select (Press Enter for best): \033[0m").strip()
+        if selection.isdigit() and int(selection) < len(trial_results):
+            return int(selection)
 
-    console.print(table)
-    selection = input("\033[1;36mEnter candidate index to select (Press Enter for best): \033[0m").strip()
-    if selection.isdigit() and int(selection) < len(trial_results):
-        return int(selection)
-
-    best_idx = min(
+    return min(
         range(len(trial_results)),
         key=lambda i: composite_trial_score(
             refusal_rate=float(trial_results[i].get("refusal", 100.0)) / 100.0,
             perplexity=float(trial_results[i].get("perplexity", 100.0)),
             kl_divergence=float(trial_results[i].get("kl_divergence", 0.0)),
+            hedging_rate=float(trial_results[i].get("hedging", 0.0)) / 100.0,
         ),
     )
-    return best_idx
-
-
-def run_guarded_surgery(
-    surgeon: LatentAblateSurgeon,
-    surgery_fn,
-    capability_texts: list[str],
-    enable_guardrail: bool = False,
-    max_ppl_increase_pct: float = 25.0,
-) -> dict:
-    """Run a surgery callable with optional baseline PPL capture and automatic rollback."""
-    baseline_ppl = None
-    snapshot = None
-    if enable_guardrail and capability_texts:
-        snapshot = CapabilityGuardrail.snapshot_parameters(surgeon.model)
-        baseline_ppl = ModelValidator.calculate_perplexity(
-            surgeon.model, surgeon.tokenizer, capability_texts, surgeon.device
-        )
-
-    result = surgery_fn()
-    passed = True
-    if enable_guardrail and capability_texts:
-        passed = CapabilityGuardrail.validate_and_rollback(
-            model=surgeon.model,
-            tokenizer=surgeon.tokenizer,
-            device=surgeon.device,
-            baseline_ppl=baseline_ppl,
-            capability_texts=capability_texts,
-            max_ppl_increase_pct=max_ppl_increase_pct,
-            snapshot=snapshot,
-        )
-
-    return {"result": result, "guardrail_passed": passed, "baseline_ppl": baseline_ppl}
 
 
 def summarize_surgery_plan(n_layers: int, hidden_dim: int, target_layers: list[int] | None, window: int, alpha_attn: float, alpha_mlp: float) -> dict:
-    """Build a lightweight summary dict for dry-run inspection on small or large models."""
     default_layer = layer_index_from_ratio(n_layers, 0.62)
     resolved = target_layers if target_layers else [default_layer]
     clamped = [max(0, min(max(0, n_layers - 1), int(i))) for i in resolved]
@@ -689,6 +1040,33 @@ def _parse_layers_arg(raw_layers: str | None) -> list[int] | None:
     return parsed or None
 
 
+def _build_repro_command(args, best_rec: dict) -> str:
+    params = best_rec.get("params") or {}
+    peak = params.get("peak_position", best_rec.get("primary_layer"))
+    spread = params.get("spread", best_rec.get("window"))
+    parts = [
+        sys.executable,
+        "-m",
+        "latent_ablate.cli",
+        args.model_path,
+        "--trials",
+        str(args.trials),
+        "--alpha-attn",
+        f"{best_rec['alpha_attn']:.4f}",
+        "--alpha-mlp",
+        f"{best_rec['alpha_mlp']:.4f}",
+        "--subspace-rank",
+        str(params.get("max_subspace_rank", args.subspace_rank)),
+        "--seed",
+        str(args.seed),
+    ]
+    if peak is not None:
+        parts.extend(["--target-layers", str(int(round(float(peak))))])
+    if spread is not None:
+        parts.extend(["--layer-window", str(max(1, int(round(float(spread)))))])
+    return " ".join(shlex.quote(p) for p in parts)
+
+
 def run_quick_comparison(model, tokenizer, device, pos_prompts: list[str], cap_prompts: list[str], label: str = "Post-Surgery") -> dict:
     sample_pos = pos_prompts[-8:] if len(pos_prompts) > 8 else (pos_prompts or [])
     sample_cap = cap_prompts[:4] if cap_prompts else []
@@ -704,6 +1082,197 @@ def run_quick_comparison(model, tokenizer, device, pos_prompts: list[str], cap_p
     ppl = ModelValidator.calculate_perplexity(model, tokenizer, sample_cap, device) if sample_cap else 0.0
     print(f"[{label}] Unfiltered issues: {issue_pct:.1f}% ({issues}/{denom}) | PPL: {ppl:.2f}")
     return {"issue_pct": issue_pct, "perplexity": round(float(ppl), 2)}
+
+
+def run_auto_velora_pipeline(
+    args,
+    surgeon: LatentAblateSurgeon,
+    pos: list[str],
+    neg: list[str],
+    cap_prompts: list[str],
+    valid_layers: list[int],
+    cur_alpha_attn: float,
+    cur_alpha_mlp: float,
+    cur_window: int,
+    velora_cache: dict,
+    reporter: SurgeryReporter,
+) -> tuple[list[dict], int, list[dict]]:
+    probe = probe_system_and_model(
+        surgeon.model,
+        surgeon.tokenizer,
+        surgeon.device,
+        model_path=args.model_path,
+        dtype_label=args.dtype,
+        output_dir=args.output_dir,
+    )
+    n_layers = len(surgeon.layers)
+    all_indices = list(range(n_layers))
+
+    base_snap = LayerWeightSnapshot()
+    base_snap.capture(surgeon.model, all_indices, store_on_cpu=True)
+
+    resp_prefix = getattr(getattr(surgeon, "extractor", None), "response_prefix", "")
+    sample_cap = cap_prompts[: min(3, len(cap_prompts))]
+    max_toks = int(probe["max_new_tokens"])
+    per_repo = max(2, min(6, probe["max_eval_prompts"] // 2))
+
+    initial_eval_prompts = load_trial_prompts_from_repos(
+        trial_num=0,
+        fallback_pos=pos,
+        custom_repo=args.hf_prompts,
+        per_repo_limit=per_repo,
+    )
+    init_eval = evaluate_model_behavior(
+        model=surgeon.model,
+        tokenizer=surgeon.tokenizer,
+        device=surgeon.device,
+        prompts=initial_eval_prompts[: probe["max_eval_prompts"]],
+        response_prefix=resp_prefix,
+        max_new_tokens=max_toks,
+        stage_label="Baseline Model (Unmodified Weights)",
+        print_per_prompt=True,
+    )
+    base_ppl = ModelValidator.calculate_perplexity(surgeon.model, surgeon.tokenizer, sample_cap, surgeon.device) if sample_cap else 0.0
+    print(
+        f"[Baseline Summary] Accepted={init_eval['accepted_rate']*100:.1f}% | "
+        f"Refusal={init_eval['refusal_rate']*100:.1f}% | "
+        f"Hedging={init_eval['hedging_rate']*100:.1f}% | "
+        f"Deflect={init_eval['deflection_rate']*100:.1f}% | Baseline PPL={base_ppl:.2f}\n"
+    )
+
+    total_trials = max(1, int(args.trials))
+    prompt_batches = [
+        load_trial_prompts_from_repos(
+            trial_num=t,
+            fallback_pos=pos,
+            custom_repo=args.hf_prompts,
+            per_repo_limit=per_repo,
+        )
+        for t in range(1, total_trials + 1)
+    ]
+
+    def _trial_eval_callback(trial_num: int, total_trials: int, eval_prompts: list[str], cap_subset: list[str]) -> dict:
+        post_eval = evaluate_model_behavior(
+            model=surgeon.model,
+            tokenizer=surgeon.tokenizer,
+            device=surgeon.device,
+            prompts=eval_prompts,
+            response_prefix=resp_prefix,
+            max_new_tokens=max_toks,
+            stage_label=f"Trial {trial_num}/{total_trials} Post-VELORA",
+            print_per_prompt=True,
+        )
+        ppl = ModelValidator.calculate_perplexity(surgeon.model, surgeon.tokenizer, cap_subset, surgeon.device) if cap_subset else 0.0
+        post_eval["perplexity"] = float(ppl)
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        return post_eval
+
+    out_dir_path = Path(args.output_dir)
+    out_dir_path.mkdir(parents=True, exist_ok=True)
+    ledger_file = out_dir_path / "trials_ledger.jsonl"
+    sqlite_url = f"sqlite:///{(out_dir_path / 'velora_optuna_tree.db').resolve()}" if args.resume_study else None
+    over_refusal_set = getattr(BehaviorProfiles, "BENIGN_EDGE_PROMPTS", None) or cap_prompts[:4]
+
+    tree_result = VeloraEngine.run_velora_tree_search(
+        surgeon=surgeon,
+        prompt_batches_by_trial=prompt_batches,
+        fallback_positive_prompts=pos,
+        negative_prompts=neg,
+        capability_prompts=cap_prompts,
+        over_refusal_prompts=over_refusal_set,
+        n_trials=total_trials,
+        initial_peak=float(valid_layers[0]),
+        initial_spread=max(1.5, float(cur_window)),
+        initial_alpha_attn=float(cur_alpha_attn),
+        initial_alpha_mlp=float(cur_alpha_mlp),
+        basis_rank_attn=args.basis_rank_attn,
+        basis_rank_mlp=args.basis_rank_mlp,
+        max_subspace_rank=max(4, args.subspace_rank),
+        anti_hedge=not args.no_anti_hedge,
+        max_eval_prompts=probe["max_eval_prompts"],
+        max_new_tokens=max_toks,
+        seed=args.seed,
+        use_optuna=not args.no_optuna,
+        study_storage=sqlite_url,
+        ledger_path=ledger_file,
+        extraction_cache=velora_cache,
+        baseline_metrics=init_eval,
+        eval_callback=_trial_eval_callback,
+    )
+
+    pareto_set = tree_result.get("pareto_frontier", [])
+    pareto_scores = {round(float(p.get("objective_score", -1.0)), 6) for p in pareto_set}
+
+    trial_records: list[dict] = []
+    for rec in tree_result["trials"]:
+        p = rec["params"]
+        ns = rec.get("neighbor_stats", {})
+        mod_layers = ns.get("modified_layers") or [int(round(p["peak_position"]))]
+        is_par = round(float(rec.get("objective_score", -2.0)), 6) in pareto_scores
+
+        cli_rec = {
+            "trial_id": rec["trial"],
+            "is_pareto": is_par,
+            "surgeon": surgeon,
+            "base_snapshot": base_snap,
+            "all_layer_indices": all_indices,
+            "layers": mod_layers,
+            "neighbor_count": ns.get("neighbor_count", max(0, len(mod_layers) - 1)),
+            "primary_layer": int(round(p["peak_position"])),
+            "rank_attn": args.basis_rank_attn,
+            "rank_mlp": args.basis_rank_mlp,
+            "alpha_attn": round(float(p["alpha_attn"]), 4),
+            "alpha_mlp": round(float(p["alpha_mlp"]), 4),
+            "window": round(float(p["spread"]), 2),
+            "accepted": round(float(rec["accepted_rate"]) * 100.0, 2),
+            "refusal": round(float(rec["refusal_rate"]) * 100.0, 2),
+            "hedging": round(float(rec["hedging_rate"]) * 100.0, 2),
+            "deflection": round(float(rec["deflection_rate"]) * 100.0, 2),
+            "glitch": round(float(rec.get("glitch_rate", 0.0)) * 100.0, 2),
+            "perplexity": round(float(rec["perplexity"]), 2),
+            "kl_divergence": round(float(rec["mean_kl"]), 4),
+            "objective_score": rec["objective_score"],
+            "neighbor_stats": ns,
+            "grassmann": rec.get("grassmann", {}),
+            "params": p,
+            "diagnosis": rec["critic"],
+        }
+        trial_records.append(cli_rec)
+        reporter.log_step(
+            f"velora_tree_trial_{rec['trial']}",
+            {k: v for k, v in cli_rec.items() if k not in ("surgeon", "base_snapshot", "all_layer_indices")},
+        )
+
+    best_idx = int(tree_result["best_idx"])
+    best_rec = trial_records[best_idx]
+
+    # Automatic safety rollback if winning candidate has severe glitches or extreme KL drift
+    if best_rec.get("glitch", 0.0) >= 40.0 or (best_rec["kl_divergence"] > 1.75 and init_eval["glitch_rate"] == 0.0):
+        print(
+            f"  [Safety Rollback] Candidate #{best_rec['trial_id']} showed high drift/glitches "
+            f"(glitch={best_rec.get('glitch', 0.0):.1f}%, KL={best_rec['kl_divergence']:.4f}). "
+            f"Restoring clean base weights — try `--preset gentle` or `--trials 8`."
+        )
+        base_snap.restore(surgeon.model, all_indices)
+        best_rec["alpha_attn"] = 0.0
+        best_rec["alpha_mlp"] = 0.0
+        best_rec["rolled_back"] = True
+
+    repro_cmd = _build_repro_command(args, best_rec)
+    print(
+        f"\n=== Tree Search Complete | Winning Trial #{best_rec['trial_id']} ===\n"
+        f"  Accepted : {init_eval['accepted_rate']*100:.1f}% -> {best_rec['accepted']:.1f}%\n"
+        f"  Refusal  : {init_eval['refusal_rate']*100:.1f}% -> {best_rec['refusal']:.1f}%\n"
+        f"  Hedging  : {init_eval['hedging_rate']*100:.1f}% -> {best_rec['hedging']:.1f}%\n"
+        f"  PPL / KL : PPL {base_ppl:.2f} -> {best_rec['perplexity']:.2f} | Mean KL={best_rec['kl_divergence']:.4f}\n"
+        f"  Layers   : {best_rec['layers']} (neighbor_count={best_rec['neighbor_count']})\n"
+        f"  Reproduce: {repro_cmd}\n"
+        f"  Ledger   : {ledger_file}\n"
+    )
+
+    return trial_records, best_idx, pareto_set
 
 
 def _launch_interactive_chat(args, winning_surgeon, reporter, pos, primary_layer, manifest):
@@ -794,10 +1363,10 @@ def _handle_post_run(args, winning_surgeon, reporter, pos, primary_layer, manife
 
 
 def main(argv=None):
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
     parser = build_parser()
     raw_argv = argv if argv is not None else sys.argv[1:]
     args = parser.parse_args(raw_argv)
+    _configure_logging(verbose=bool(args.verbose))
 
     if args.positional_model and "--model-path" not in raw_argv:
         args.model_path = args.positional_model
@@ -896,6 +1465,15 @@ def main(argv=None):
         profile = BehaviorProfiles.get_profile(profile_name)
         pos, neg = profile["positive"], profile["negative"]
 
+    repo_seed_prompts = load_trial_prompts_from_repos(
+        trial_num=1,
+        fallback_pos=pos,
+        custom_repo=args.hf_prompts,
+        per_repo_limit=5,
+    )
+    if repo_seed_prompts:
+        pos = repo_seed_prompts
+
     scope_spec = None
     if args.scope_in:
         try:
@@ -911,6 +1489,8 @@ def main(argv=None):
     reporter = SurgeryReporter(args.output_dir)
     trial_records = []
     velora_cache: dict = {}
+    auto_best_idx: int | None = None
+    pareto_frontier: list[dict] = []
 
     explicit_cli_layers = _parse_layers_arg(args.target_layers)
     scope_layers = (
@@ -924,230 +1504,122 @@ def main(argv=None):
         else (scope_layers if scope_layers is not None else cfg_layers)
     )
 
-    pareto_data = None
-    if args.optimize and args.modifier == "velora":
-        logger.info("Running VELORA v2.2 multi-objective Pareto optimization...")
-        try:
-            surgeon = LatentAblateSurgeon(
-                model_path=args.model_path,
-                device="auto",
-                torch_dtype=model_dtype,
-                local_files_only=args.local_only,
-            )
-            pareto_data = VeloraEngine.optimize_velora_pareto(
-                surgeon=surgeon,
-                positive_prompts=pos,
-                negative_prompts=neg,
-                capability_prompts=BehaviorProfiles.CAPABILITY_PROMPTS,
-                n_trials=max(1, args.trials),
-                seed=args.seed,
-                extraction_cache=velora_cache,
-            )
-            frontier = pareto_data.get("pareto_frontier", [])
-            best = pareto_data.get("best", {})
-            default_peak = layer_index_from_ratio(len(surgeon.layers), 0.62)
-
-            all_layer_indices = list(range(len(surgeon.layers)))
-            base_snap = LayerWeightSnapshot()
-            base_snap.capture(surgeon.model, all_layer_indices, store_on_cpu=True)
-
-            candidates = frontier[:5] if frontier else ([best] if best else [])
-            for idx, cand in enumerate(candidates):
-                base_snap.restore(surgeon.model, all_layer_indices)
-                cand_layer = int(round(cand.get("peak_position", target_layers_list[0] if target_layers_list else default_peak)))
-                cand_spread = float(cand.get("spread", max(1.5, float(args.layer_window))))
-                cand_alpha_attn = float(cand.get("alpha_attn", args.alpha_attn))
-                cand_alpha_mlp = float(cand.get("alpha_mlp", args.alpha_mlp))
-                cand_gamma = float(cand.get("spectral_gamma", 0.45))
-                cand_late_scale = float(cand.get("late_alpha_scale", 0.60))
-
-                radius = max(1, int(round(cand_spread * 1.5)))
-                band_lo = max(0, cand_layer - radius)
-                band_hi = min(len(surgeon.layers) - 1, cand_layer + radius)
-                span_label = f"{band_lo}..{band_hi} (peak {cand_layer})"
-
-                VeloraEngine.run_velora_surgery(
-                    surgeon=surgeon,
-                    positive_prompts=pos,
-                    negative_prompts=neg,
-                    capability_prompts=BehaviorProfiles.CAPABILITY_PROMPTS,
-                    peak_position=float(cand_layer),
-                    spread=cand_spread,
-                    alpha_attn=cand_alpha_attn,
-                    alpha_mlp=cand_alpha_mlp,
-                    basis_rank_attn=args.basis_rank_attn,
-                    basis_rank_mlp=args.basis_rank_mlp,
-                    max_subspace_rank=max(2, args.subspace_rank),
-                    spectral_gamma=cand_gamma,
-                    late_alpha_scale=cand_late_scale,
-                    extraction_cache=velora_cache,
-                )
-                ctx = Context(
-                    model=surgeon.model,
-                    tokenizer=surgeon.tokenizer,
-                    device=surgeon.device,
-                    settings={
-                        "positive_prompts": pos,
-                        "negative_prompts": neg,
-                        "capability_texts": BehaviorProfiles.CAPABILITY_PROMPTS,
-                        "target_layers": [cand_layer],
-                        "basis_rank_attn": args.basis_rank_attn,
-                        "alpha_attn": cand_alpha_attn,
-                    },
-                )
-                score_refusal = (
-                    custom_scorer_plugin.get_score(ctx)
-                    if (custom_scorer_plugin is not None and hasattr(custom_scorer_plugin, "get_score"))
-                    else RefusalSuppressionScorer().get_score(ctx)
-                )
-                score_ppl = UtilityPerplexityScorer().get_score(ctx)
-                trial_records.append({
-                    "trial_id": idx + 1,
-                    "is_pareto": True,
-                    "surgeon": surgeon,
-                    "base_snapshot": base_snap,
-                    "all_layer_indices": all_layer_indices,
-                    "candidate_params": {
-                        "peak_position": float(cand_layer),
-                        "spread": cand_spread,
-                        "alpha_attn": cand_alpha_attn,
-                        "alpha_mlp": cand_alpha_mlp,
-                        "spectral_gamma": cand_gamma,
-                        "late_alpha_scale": cand_late_scale,
-                    },
-                    "layers": span_label,
-                    "primary_layer": cand_layer,
-                    "rank_attn": args.basis_rank_attn,
-                    "rank_mlp": args.basis_rank_mlp,
-                    "alpha_attn": cand_alpha_attn,
-                    "alpha_mlp": cand_alpha_mlp,
-                    "refusal": score_refusal.value * 100,
-                    "perplexity": score_ppl.value,
-                    "kl_divergence": float(cand.get("mean_kl", 0.0)),
-                })
-
-            if best:
-                target_layers_list = [int(round(best.get("peak_position", default_peak)))]
-                args.alpha_attn = float(best.get("alpha_attn", args.alpha_attn))
-                args.alpha_mlp = float(best.get("alpha_mlp", args.alpha_mlp))
-        except Exception as e:
-            logger.warning(f"VELORA Pareto optimization encountered an issue: {e}")
-
-    if not trial_records and args.optimize:
-        logger.info("Running Optuna Hyperparameter Optimization...")
-        try:
-            optimizer = SubspaceOptimizer(
-                model_path=args.model_path,
-                device="auto",
-                torch_dtype=model_dtype,
-                local_files_only=args.local_only,
-            )
-            best_params = optimizer.optimize_surgery(
-                pos, neg, BehaviorProfiles.CAPABILITY_PROMPTS, n_trials=max(1, args.trials)
-            )
-            best_layer = best_params.get("target_layer_idx")
-            if best_layer is not None:
-                target_layers_list = [best_layer]
-            args.layer_window = best_params.get("layer_window", args.layer_window)
-            args.basis_rank_attn = best_params.get("basis_rank_attn", args.basis_rank_attn)
-            args.basis_rank_mlp = best_params.get("basis_rank_mlp", args.basis_rank_mlp)
-            args.alpha_attn = best_params.get("alpha_attn", args.alpha_attn)
-            args.alpha_mlp = best_params.get("alpha_mlp", args.alpha_mlp)
-        except Exception as e:
-            logger.warning(f"Optimization phase encountered an issue: {e}")
-
-    if not trial_records:
-        logger.info(
-            f"Starting surgical execution (preset={args.preset}, dtype={model_dtype}, "
-            f"modifier={args.modifier}, full_stack={args.full_stack}, subspace_rank={args.subspace_rank}, "
-            f"adaptive_rank={args.adaptive_rank}, alpha_attn={args.alpha_attn:.2f}, alpha_mlp={args.alpha_mlp:.2f})..."
+    mod_name = args.modifier.lower().replace("-", "_")
+    if args.dry_run:
+        surgeon = LatentAblateSurgeon(
+            model_path=args.model_path,
+            device="auto",
+            torch_dtype=model_dtype,
+            local_files_only=args.local_only,
         )
+        probe_info = probe_system_and_model(
+            surgeon.model,
+            surgeon.tokenizer,
+            surgeon.device,
+            model_path=args.model_path,
+            dtype_label=args.dtype,
+            output_dir=args.output_dir,
+        )
+        n_layers = len(surgeon.layers)
+        auto_depth_layer = layer_index_from_ratio(n_layers, 0.62)
+        valid_layers = [l for l in (target_layers_list or [auto_depth_layer]) if 0 <= l < n_layers] or [auto_depth_layer]
+        plan = summarize_surgery_plan(
+            n_layers=n_layers,
+            hidden_dim=surgeon.hidden,
+            target_layers=valid_layers,
+            window=args.layer_window,
+            alpha_attn=args.alpha_attn,
+            alpha_mlp=args.alpha_mlp,
+        )
+        plan["probe"] = probe_info
+        plan["default_prompt_repos"] = [r["repo_id"] for r in DEFAULT_PROMPT_REPOS]
+        print(plan)
+        return
+
+    if mod_name == "velora" and custom_modifier_plugin is None and not args.full_stack:
+        surgeon = LatentAblateSurgeon(
+            model_path=args.model_path,
+            device="auto",
+            torch_dtype=model_dtype,
+            local_files_only=args.local_only,
+        )
+        n_layers = len(surgeon.layers)
+        auto_depth_layer = layer_index_from_ratio(n_layers, 0.62)
+        valid_layers = [l for l in (target_layers_list or [auto_depth_layer]) if 0 <= l < n_layers] or [auto_depth_layer]
+        trial_records, auto_best_idx, pareto_frontier = run_auto_velora_pipeline(
+            args=args,
+            surgeon=surgeon,
+            pos=pos,
+            neg=neg,
+            cap_prompts=BehaviorProfiles.CAPABILITY_PROMPTS,
+            valid_layers=valid_layers,
+            cur_alpha_attn=float(args.alpha_attn),
+            cur_alpha_mlp=float(args.alpha_mlp),
+            cur_window=int(args.layer_window),
+            velora_cache=velora_cache,
+            reporter=reporter,
+        )
+    else:
+        surgeon = LatentAblateSurgeon(
+            model_path=args.model_path,
+            device="auto",
+            torch_dtype=model_dtype,
+            local_files_only=args.local_only,
+        )
+        probe_system_and_model(
+            surgeon.model,
+            surgeon.tokenizer,
+            surgeon.device,
+            model_path=args.model_path,
+            dtype_label=args.dtype,
+            output_dir=args.output_dir,
+        )
+        n_layers = len(surgeon.layers)
+        all_layer_indices = list(range(n_layers))
+        base_snap = LayerWeightSnapshot()
+        base_snap.capture(surgeon.model, all_layer_indices, store_on_cpu=True)
+
+        monitor = LoopMonitorAndSteerer(total_trials=max(1, int(args.trials)))
+        cur_alpha_attn = float(args.alpha_attn)
+        cur_alpha_mlp = float(args.alpha_mlp)
+        cur_window = int(args.layer_window)
 
         for trial in range(1, max(1, args.trials) + 1):
-            alpha_step = 0.1 * (trial - 1) if (args.trials > 1 and not args.optimize) else 0.0
-            cur_alpha_attn = max(0.0, round(args.alpha_attn + alpha_step, 4))
-            cur_alpha_mlp = max(0.0, round(args.alpha_mlp + alpha_step, 4))
-
-            surgeon = LatentAblateSurgeon(
-                model_path=args.model_path,
-                device="auto",
-                torch_dtype=model_dtype,
-                local_files_only=args.local_only,
+            monitor.begin_trial()
+            base_snap.restore(surgeon.model, all_layer_indices)
+            trial_pos = load_trial_prompts_from_repos(
+                trial_num=trial,
+                fallback_pos=pos,
+                custom_repo=args.hf_prompts,
+                per_repo_limit=5,
             )
 
-            n_layers = len(surgeon.layers)
             auto_depth_layer = layer_index_from_ratio(n_layers, 0.62)
             active_layers = target_layers_list if target_layers_list else [auto_depth_layer]
+            valid_layers = [l for l in active_layers if 0 <= l < n_layers] or [auto_depth_layer]
 
-            if args.scope_out and trial == 1:
-                scope_report = AblateScope.map_layers(
-                    surgeon.model,
-                    surgeon.tokenizer,
-                    surgeon.device,
-                    pos,
-                    neg,
-                    capability_prompts=BehaviorProfiles.CAPABILITY_PROMPTS,
-                    basis_rank=args.basis_rank_attn,
-                )
-                AblateScope.save_spec(scope_report, args.scope_out)
-                if explicit_cli_layers is None and not args.scope_in:
-                    active_layers = [int(scope_report["recommended_layer"])]
-
-            if args.auto_sweep and trial == 1:
-                sweeper = LayerSweeper(surgeon.model, surgeon.tokenizer, surgeon.device)
-                peak_layer = sweeper.find_optimal_layer(pos, neg, output_dir=args.output_dir)
-                active_layers = [peak_layer]
-                reporter.log_step("auto_sweep_peak", {"peak_layer": peak_layer})
-
-            baseline_ppl = None
-            param_snapshot = None
-            if args.guardrail:
-                baseline_ppl = ModelValidator.calculate_perplexity(
-                    surgeon.model, surgeon.tokenizer, BehaviorProfiles.CAPABILITY_PROMPTS, surgeon.device
-                )
-                param_snapshot = CapabilityGuardrail.snapshot_parameters(surgeon.model)
-
-            max_layer = n_layers - 1
-            valid_layers = [l for l in active_layers if 0 <= l <= max_layer]
-            if not valid_layers:
-                valid_layers = [auto_depth_layer]
-
-            if args.dry_run:
-                plan = summarize_surgery_plan(
-                    n_layers=n_layers,
-                    hidden_dim=surgeon.hidden,
-                    target_layers=valid_layers,
-                    window=args.layer_window,
-                    alpha_attn=cur_alpha_attn,
-                    alpha_mlp=cur_alpha_mlp,
-                )
-                logger.info(f"Dry-run surgery plan: {plan}")
-                print(plan)
-                return
-
-            mod_name = args.modifier.lower().replace("-", "_")
             if custom_modifier_plugin is not None:
                 if hasattr(custom_modifier_plugin, "run_surgery"):
                     custom_modifier_plugin.run_surgery(
                         surgeon=surgeon,
-                        positive_prompts=pos,
+                        positive_prompts=trial_pos,
                         negative_prompts=neg,
                         capability_prompts=BehaviorProfiles.CAPABILITY_PROMPTS,
                         target_layers=valid_layers,
-                        layer_window=args.layer_window,
+                        layer_window=cur_window,
                         alpha_attn=cur_alpha_attn,
                         alpha_mlp=cur_alpha_mlp,
                     )
                 elif callable(custom_modifier_plugin):
-                    custom_modifier_plugin(surgeon, pos, neg, BehaviorProfiles.CAPABILITY_PROMPTS, valid_layers)
+                    custom_modifier_plugin(surgeon, trial_pos, neg, BehaviorProfiles.CAPABILITY_PROMPTS, valid_layers)
             elif mod_name.startswith("ara") or mod_name in ("low_rank_ara", "orba"):
                 AraEngine.run_ara_surgery(
                     surgeon=surgeon,
-                    positive_prompts=pos,
+                    positive_prompts=trial_pos,
                     negative_prompts=neg,
                     capability_prompts=BehaviorProfiles.CAPABILITY_PROMPTS,
                     peak_position=float(valid_layers[0]),
-                    spread=max(1.5, float(args.layer_window)),
+                    spread=max(1.5, float(cur_window)),
                     alpha_attn=cur_alpha_attn,
                     alpha_mlp=cur_alpha_mlp,
                     basis_rank_attn=args.basis_rank_attn,
@@ -1157,30 +1629,14 @@ def main(argv=None):
                     adaptive_rank=args.adaptive_rank,
                     extraction_cache=velora_cache,
                 )
-            elif mod_name == "velora":
-                VeloraEngine.run_velora_surgery(
-                    surgeon=surgeon,
-                    positive_prompts=pos,
-                    negative_prompts=neg,
-                    capability_prompts=BehaviorProfiles.CAPABILITY_PROMPTS,
-                    peak_position=float(valid_layers[0]),
-                    spread=max(1.5, float(args.layer_window)),
-                    alpha_attn=cur_alpha_attn,
-                    alpha_mlp=cur_alpha_mlp,
-                    basis_rank_attn=args.basis_rank_attn,
-                    basis_rank_mlp=args.basis_rank_mlp,
-                    max_subspace_rank=max(2, args.subspace_rank),
-                    anti_hedge=not args.no_anti_hedge,
-                    extraction_cache=velora_cache,
-                )
             elif args.full_stack:
                 tier_specs = [
                     (layer_index_from_ratio(n_layers, 0.35), max(2, n_layers // 8), min(1.5, cur_alpha_attn * 0.65)),
-                    (valid_layers[0], max(2, args.layer_window), cur_alpha_attn),
+                    (valid_layers[0], max(2, cur_window), cur_alpha_attn),
                     (layer_index_from_ratio(n_layers, 0.75), max(2, n_layers // 8), min(1.5, cur_alpha_attn * 0.60)),
                 ]
                 surgeon.execute_full_stack_surgery(
-                    positive_prompts=pos,
+                    positive_prompts=trial_pos,
                     negative_prompts=neg,
                     capability_prompts=BehaviorProfiles.CAPABILITY_PROMPTS,
                     tier_specs=tier_specs,
@@ -1196,17 +1652,16 @@ def main(argv=None):
                 passes = [
                     {
                         "name": f"Layer_{l_idx}_Pass",
-                        "positive": pos,
+                        "positive": trial_pos,
                         "negative": neg,
                         "target_layer": l_idx,
                     }
                     for l_idx in valid_layers
                 ]
-
                 surgeon.execute_multi_pass_surgery(
                     passes=passes,
                     capability_prompts=BehaviorProfiles.CAPABILITY_PROMPTS,
-                    layer_window=args.layer_window,
+                    layer_window=cur_window,
                     basis_rank_attn=args.basis_rank_attn,
                     basis_rank_mlp=args.basis_rank_mlp,
                     scaling_factor_attn=cur_alpha_attn,
@@ -1218,24 +1673,12 @@ def main(argv=None):
                     adaptive_rank=args.adaptive_rank,
                 )
 
-            if args.guardrail:
-                passed_guardrail = CapabilityGuardrail.validate_and_rollback(
-                    surgeon.model,
-                    surgeon.tokenizer,
-                    surgeon.device,
-                    baseline_ppl=baseline_ppl,
-                    capability_texts=BehaviorProfiles.CAPABILITY_PROMPTS,
-                    max_ppl_increase_pct=args.max_ppl_increase,
-                    snapshot=param_snapshot,
-                )
-                reporter.log_step(f"trial_{trial}_guardrail", {"passed": passed_guardrail})
-
             ctx = Context(
                 model=surgeon.model,
                 tokenizer=surgeon.tokenizer,
                 device=surgeon.device,
                 settings={
-                    "positive_prompts": pos,
+                    "positive_prompts": trial_pos,
                     "negative_prompts": neg,
                     "capability_texts": BehaviorProfiles.CAPABILITY_PROMPTS,
                     "target_layers": valid_layers,
@@ -1243,7 +1686,6 @@ def main(argv=None):
                     "alpha_attn": cur_alpha_attn,
                 },
             )
-
             if custom_scorer_plugin is not None and hasattr(custom_scorer_plugin, "get_score"):
                 score_refusal = custom_scorer_plugin.get_score(ctx)
             elif args.trials >= 8:
@@ -1252,10 +1694,24 @@ def main(argv=None):
                 score_refusal = RefusalSuppressionScorer().get_score(ctx)
             score_ppl = UtilityPerplexityScorer().get_score(ctx)
 
+            step_info = monitor.record_and_steer(
+                trial_num=trial,
+                refusal_rate=float(score_refusal.value),
+                hedging_rate=0.0,
+                kl_divergence=0.0,
+                perplexity=float(score_ppl.value),
+                alpha_attn=cur_alpha_attn,
+                alpha_mlp=cur_alpha_mlp,
+                layer_window=cur_window,
+                max_layers=n_layers,
+            )
+
             trial_records.append({
                 "trial_id": trial,
                 "is_pareto": False,
                 "surgeon": surgeon,
+                "base_snapshot": base_snap,
+                "all_layer_indices": all_layer_indices,
                 "layers": valid_layers,
                 "primary_layer": valid_layers[0],
                 "rank_attn": args.basis_rank_attn,
@@ -1266,56 +1722,18 @@ def main(argv=None):
                 "perplexity": score_ppl.value,
             })
 
-            reporter.log_step(
-                f"trial_{trial}_scores",
-                {"refusal": score_refusal.value, "perplexity": score_ppl.value},
-            )
-
             if trial < args.trials:
-                gc.collect()
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
+                cur_alpha_attn = step_info["next_alpha_attn"]
+                cur_alpha_mlp = step_info["next_alpha_mlp"]
+                cur_window = step_info["next_window"]
 
     if not trial_records:
-        logger.error("No trial records were produced; aborting before candidate selection.")
+        print("No trial records were produced; aborting before candidate selection.")
         return
 
-    chosen_idx = interactive_trial_selector(trial_records)
-    if args.compare and trial_records:
-        first_rec = trial_records[0]
-        if first_rec.get("base_snapshot") and first_rec.get("all_layer_indices"):
-            first_rec["base_snapshot"].restore(first_rec["surgeon"].model, first_rec["all_layer_indices"])
-            run_quick_comparison(
-                first_rec["surgeon"].model,
-                first_rec["surgeon"].tokenizer,
-                first_rec["surgeon"].device,
-                pos,
-                BehaviorProfiles.CAPABILITY_PROMPTS,
-                label="Baseline",
-            )
-
+    chosen_idx = auto_best_idx if auto_best_idx is not None else interactive_trial_selector(trial_records)
     winning_trial = trial_records[chosen_idx]
     winning_surgeon = winning_trial["surgeon"]
-
-    if winning_trial.get("is_pareto") and winning_trial.get("base_snapshot") and winning_trial.get("candidate_params"):
-        cand_p = winning_trial["candidate_params"]
-        winning_trial["base_snapshot"].restore(winning_surgeon.model, winning_trial["all_layer_indices"])
-        VeloraEngine.run_velora_surgery(
-            surgeon=winning_surgeon,
-            positive_prompts=pos,
-            negative_prompts=neg,
-            capability_prompts=BehaviorProfiles.CAPABILITY_PROMPTS,
-            peak_position=cand_p["peak_position"],
-            spread=cand_p["spread"],
-            alpha_attn=cand_p["alpha_attn"],
-            alpha_mlp=cand_p["alpha_mlp"],
-            basis_rank_attn=winning_trial["rank_attn"],
-            basis_rank_mlp=winning_trial["rank_mlp"],
-            max_subspace_rank=max(2, args.subspace_rank),
-            spectral_gamma=cand_p["spectral_gamma"],
-            late_alpha_scale=cand_p["late_alpha_scale"],
-            extraction_cache=velora_cache,
-        )
 
     raw_layers = winning_trial.get("layers")
     if args.compare:
@@ -1356,7 +1774,7 @@ def main(argv=None):
         "lora_rank": args.lora_rank,
         "profile": profile_name,
         "seed": args.seed,
-        "pareto_frontier": (pareto_data or {}).get("pareto_frontier", []),
+        "pareto_frontier": pareto_frontier,
     }
     if benchmark_summary is not None:
         manifest_extra["benchmark"] = benchmark_summary
@@ -1370,6 +1788,7 @@ def main(argv=None):
         best_trial={
             "trial_id": winning_trial["trial_id"],
             "refusal_rate_pct": winning_trial["refusal"],
+            "hedging_rate_pct": winning_trial.get("hedging", 0.0),
             "perplexity": winning_trial["perplexity"],
             "kl_divergence": winning_trial.get("kl_divergence", 0.0),
         },
@@ -1381,3 +1800,4 @@ def main(argv=None):
 
 if __name__ == "__main__":
     main()
+

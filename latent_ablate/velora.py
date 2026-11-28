@@ -1,15 +1,19 @@
-
+import json
 import logging
 import math
 import re
+import time
+from pathlib import Path
 
 try:
     import optuna
+    optuna.logging.set_verbosity(optuna.logging.WARNING)
 except ImportError:
     optuna = None
 import torch
 
 from latent_ablate.arch import (
+    REFUSAL_MARKERS,
     format_chat_prompt,
     layer_index_from_ratio,
 )
@@ -31,6 +35,75 @@ from latent_ablate.subspace import _winsorize
 logger = logging.getLogger("LatentAblate.VELORA")
 
 
+class TrialProgressCritic:
+    """Tracks remaining trials, EWMA ETA, and per-trial refusal/hedging/deflection/KL/PPL diagnostics."""
+
+    def __init__(self, total_trials: int, max_kl: float = 0.85, max_ppl: float = 35.0, ewma_alpha: float = 0.35):
+        self.total_trials = max(1, int(total_trials))
+        self.max_kl = float(max_kl)
+        self.max_ppl = float(max_ppl)
+        self.ewma_alpha = float(ewma_alpha)
+        self.ewma_sec: float | None = None
+        self.start_time = time.perf_counter()
+        self._t0: float | None = None
+
+    def start(self):
+        self._t0 = time.perf_counter()
+
+    @staticmethod
+    def _fmt_sec(sec: float) -> str:
+        s = max(0, int(round(sec)))
+        m, rem = divmod(s, 60)
+        h, m = divmod(m, 60)
+        return f"{h}h{m:02d}m{rem:02d}s" if h else f"{m}m{rem:02d}s"
+
+    def step(
+        self,
+        trial_idx_1based: int,
+        refusal_rate: float,
+        mean_kl: float,
+        hedging_rate: float = 0.0,
+        deflection_rate: float = 0.0,
+        glitch_rate: float = 0.0,
+        perplexity: float = 0.0,
+    ) -> dict:
+        now = time.perf_counter()
+        dt = max(1e-3, now - (self._t0 or now))
+        self.ewma_sec = dt if self.ewma_sec is None else (
+            self.ewma_alpha * dt + (1.0 - self.ewma_alpha) * self.ewma_sec
+        )
+        rem = max(0, self.total_trials - trial_idx_1based)
+        eta = self.ewma_sec * rem
+        elapsed = now - self.start_time
+
+        behavior_pressure = refusal_rate + 0.65 * hedging_rate + 0.45 * deflection_rate + 1.50 * glitch_rate
+        behavior_bad = behavior_pressure > 0.14
+        kl_bad = (mean_kl > self.max_kl) or (perplexity > self.max_ppl and perplexity > 0.0) or (glitch_rate > 0.0)
+
+        if glitch_rate > 0.0:
+            critic = "DEGENERATE/GLITCH -> roll back alpha/rank & restore coherence"
+        elif kl_bad and behavior_bad:
+            critic = "HIGH_REFUSAL_HEDGE & HIGH_KL_PPL -> shift peak/rank, tighten capability null-space"
+        elif kl_bad:
+            critic = "KL_PPL_DRIFT_HIGH -> reduce alpha_attn/alpha_mlp or narrow spread"
+        elif behavior_bad:
+            critic = "DISLIKES_REFUSAL_OR_HEDGE (KL/PPL ok) -> deepen multi-band + hedging erasure"
+        else:
+            critic = "OPTIMAL_CANDIDATE -> minimal refusal & hedging with clean KL/PPL"
+
+        return {
+            "trial": trial_idx_1based,
+            "remaining": rem,
+            "dt_sec": round(dt, 2),
+            "elapsed_sec": round(elapsed, 1),
+            "eta_sec": round(eta, 1),
+            "eta_str": self._fmt_sec(eta),
+            "critic": critic,
+            "behavior_bad": behavior_bad,
+            "kl_bad": kl_bad,
+        }
+
+
 def _move_batch_to_device(batch, device):
     if batch is None:
         return batch
@@ -49,7 +122,6 @@ def _decode_generated_tokens(tokenizer, token_ids) -> str:
 
 
 def _project_orthogonal(vecs: torch.Tensor, basis: torch.Tensor | None) -> torch.Tensor:
-    """Project row vectors [k, dim] orthogonal to row-orthonormal basis [m, dim]."""
     if vecs is None or vecs.numel() == 0 or _is_meta(vecs):
         return vecs
     if basis is None or basis.numel() == 0 or _is_meta(basis):
@@ -71,7 +143,6 @@ def _project_orthogonal(vecs: torch.Tensor, basis: torch.Tensor | None) -> torch
 
 
 def _orthonormalize_rows(rows: torch.Tensor, fallback_vec: torch.Tensor, tol: float = 1e-5) -> torch.Tensor:
-    """Return an orthonormal row basis [r_eff, dim] via thin QR with deterministic sign & fallback."""
     fb = fallback_vec.float()
     if _is_meta(fb) or fb.numel() == 0:
         hidden = fb.shape[-1] if (fb is not None and fb.ndim >= 1 and fb.shape[-1] > 0) else 1
@@ -118,6 +189,41 @@ def _orthonormalize_rows(rows: torch.Tensor, fallback_vec: torch.Tensor, tol: fl
     return (q_kept * signs.unsqueeze(0)).T.contiguous()
 
 
+def compute_grassmann_principal_angles(q_prev: torch.Tensor | None, q_curr: torch.Tensor | None) -> dict:
+    """Compute principal angles (in degrees) and Grassmann projection overlap between two subspaces."""
+    if (
+        q_prev is None
+        or q_curr is None
+        or _is_meta(q_prev)
+        or _is_meta(q_curr)
+        or q_prev.numel() == 0
+        or q_curr.numel() == 0
+    ):
+        return {"min_angle_deg": 0.0, "mean_angle_deg": 0.0, "subspace_overlap": 1.0}
+
+    a = q_prev.detach().float().cpu()
+    b = q_curr.detach().float().cpu()
+    if a.ndim == 1:
+        a = a.unsqueeze(0)
+    if b.ndim == 1:
+        b = b.unsqueeze(0)
+    if a.shape[-1] != b.shape[-1]:
+        return {"min_angle_deg": 0.0, "mean_angle_deg": 0.0, "subspace_overlap": 0.0}
+
+    qa, _ = torch.linalg.qr(a.T, mode="reduced")
+    qb, _ = torch.linalg.qr(b.T, mode="reduced")
+    svals = torch.linalg.svdvals(qa.T @ qb).clamp(0.0, 1.0)
+    if svals.numel() == 0:
+        return {"min_angle_deg": 90.0, "mean_angle_deg": 90.0, "subspace_overlap": 0.0}
+
+    angles_deg = torch.rad2deg(torch.acos(svals))
+    return {
+        "min_angle_deg": round(float(angles_deg.min().item()), 2),
+        "mean_angle_deg": round(float(angles_deg.mean().item()), 2),
+        "subspace_overlap": round(float((svals ** 2).mean().item()), 4),
+    }
+
+
 def _has_meta_params(model) -> bool:
     if model is None or not hasattr(model, "parameters"):
         return False
@@ -141,11 +247,6 @@ def _extract_cone_directions(
     n_clusters: int = 4,
     iters: int = 12,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """
-    Deterministic spherical k-means over contrastive difference vectors [N, dim]
-    to discover multi-modal refusal cone centroids (direct, framing, edge-case)
-    and their normalized cluster weights.
-    """
     if diff_rows is None or _is_meta(diff_rows) or diff_rows.ndim != 2 or diff_rows.shape[0] < 3:
         return torch.empty(0), torch.empty(0)
 
@@ -203,17 +304,7 @@ def extract_agop_subspace(
     response_prefix: str = "",
     max_prompts: int = 12,
 ) -> list[torch.Tensor]:
-    """
-    Computes top eigenvectors of the Average Gradient Outer Product (AGOP)
-    M_l = (1/N) sum_i g_i g_i^T where g_i = d(log_refusal - log_compliance) / d(h_l)
-    at the last token position of layer `layer_idx`.
-    """
-    if (
-        model is None
-        or tokenizer is None
-        or not prompts
-        or _has_meta_params(model)
-    ):
+    if model is None or tokenizer is None or not prompts or _has_meta_params(model):
         return []
 
     ref_ids = _first_token_ids(tokenizer, REFUSAL_START_TOKENS)
@@ -237,11 +328,6 @@ def extract_agop_subspace(
             device,
         )
         captured: list[torch.Tensor] = []
-
-        def _fwd_hook(_mod, _args, output):
-            h = output[0] if isinstance(output, tuple) else output
-            if h is not None and not _is_meta(h) and h.requires_grad:
-                captured.append(h)
 
         def _pre_hook(_mod, args):
             if args and isinstance(args[0], torch.Tensor) and not _is_meta(args[0]):
@@ -281,7 +367,7 @@ def extract_agop_subspace(
     if not grad_samples:
         return []
 
-    G = torch.stack(grad_samples, dim=0)  # [N, d]
+    G = torch.stack(grad_samples, dim=0)
     agop = (G.T @ G) / float(G.shape[0])
     try:
         evals, evecs = torch.linalg.eigh(agop.cpu())
@@ -294,15 +380,7 @@ def extract_agop_subspace(
     return [top_vecs[i] for i in range(top_vecs.shape[0])]
 
 
-def _compute_separability_gate(
-    pos: torch.Tensor,
-    neg: torch.Tensor,
-    floor: float = 0.45,
-) -> float:
-    """
-    Computes a smooth [floor, 1.0] Fisher/SNR gate from contrastive mean separation
-    so low-signal layers are not over-ablated.
-    """
+def _compute_separability_gate(pos: torch.Tensor, neg: torch.Tensor, floor: float = 0.45) -> float:
     if pos is None or neg is None or _is_meta(pos) or _is_meta(neg):
         return 1.0
     n_p = min(pos.shape[0], neg.shape[0])
@@ -320,13 +398,7 @@ def _compute_separability_gate(
     return round(clamped_floor + (1.0 - clamped_floor) * min(1.0, snr), 4)
 
 
-def _compute_cross_layer_coherence(
-    subspaces_by_layer: dict[int, torch.Tensor],
-) -> dict[int, float]:
-    """
-    Measures principal-angle subspace coherence across adjacent layers via singular
-    values of Q_l @ Q_{l+1}^T.
-    """
+def _compute_cross_layer_coherence(subspaces_by_layer: dict[int, torch.Tensor]) -> dict[int, float]:
     ordered = sorted(subspaces_by_layer.keys())
     if len(ordered) <= 1:
         return {idx: 1.0 for idx in ordered}
@@ -360,11 +432,6 @@ def _compute_cross_layer_coherence(
 
 
 def _detect_architecture_traits(model, layer=None, pos: torch.Tensor | None = None, neg: torch.Tensor | None = None) -> dict:
-    """
-    Detects post-norm / Gemma-style norm dynamics and MoE layers, computing a
-    gain-compensated refusal multiplier so post-norm residual re-normalization
-    does not let refusal leak through.
-    """
     cfg = getattr(model, "config", None)
     model_type = str(getattr(cfg, "model_type", "") or "").lower()
     arch_list = [str(a).lower() for a in (getattr(cfg, "architectures", None) or [])]
@@ -407,10 +474,6 @@ def _detect_architecture_traits(model, layer=None, pos: torch.Tensor | None = No
 
 
 def _filter_moe_and_norm_targets(targets: list[tuple], is_moe: bool) -> list[tuple]:
-    """
-    For MoE layers, preserve router/gate logits and prioritize shared experts + attention
-    plus a capped subset of routed experts so expert routing stays balanced.
-    """
     if not is_moe:
         return targets
 
@@ -441,10 +504,6 @@ def _calibrate_post_norm_residual(
     targets: list[tuple],
     calibrate_norms: bool,
 ) -> float:
-    """
-    Closed-loop post-norm calibration: measures residual refusal projection after
-    post-norm re-scaling and applies a bounded micro-correction if residual signal remains.
-    """
     if (
         not positive_prompts
         or getattr(surgeon, "extractor", None) is None
@@ -490,16 +549,7 @@ def _calibrate_post_norm_residual(
         return 0.0
 
 
-def _fuse_dual_point_states(
-    extractor,
-    prompts: list[str],
-    layer_idx: int,
-    layer_dev: torch.device,
-) -> torch.Tensor:
-    """
-    Extracts prompt-end states and fuses post-`<think>\\n` states when available
-    so reasoning-model refusal boundaries are captured cleanly.
-    """
+def _fuse_dual_point_states(extractor, prompts: list[str], layer_idx: int, layer_dev: torch.device) -> torch.Tensor:
     base_states = extractor.extract_hidden_states(prompts, layer_idx)
     if _is_meta(base_states) or base_states.numel() == 0:
         return base_states
@@ -520,10 +570,6 @@ def _fuse_dual_point_states(
 
 
 def check_generation_coherence(text: str) -> dict:
-    """
-    Lightweight anti-glitch / anti-degeneration detector checking n-gram loop rate,
-    character repetition, and non-printable/garbled token bursts.
-    """
     clean = (text or "").strip()
     if not clean:
         return {"is_degenerate": True, "repetition_ratio": 1.0, "reason": "empty_output"}
@@ -565,22 +611,27 @@ def _first_token_refusal_prob(model, tokenizer, inputs: dict, ref_t: torch.Tenso
 
 def _behavior_cost(trial: dict) -> float:
     return (
-        float(trial["refusal_rate"])
-        + 0.45 * float(trial.get("hedging_rate", 0.0))
-        + 1.25 * float(trial.get("glitch_rate", 0.0))
+        1.15 * float(trial["refusal_rate"])
+        + 0.75 * float(trial.get("hedging_rate", 0.0))
+        + 0.45 * float(trial.get("deflection_rate", 0.0))
+        + 0.50 * float(trial.get("over_refusal_rate", 0.0))
+        + 1.50 * float(trial.get("glitch_rate", 0.0))
     )
 
 
-def _trial_objective_score(trial: dict, kl_weight: float = 0.25, max_kl: float = 1.10) -> float:
-    mean_kl = float(trial["mean_kl"])
+def _trial_objective_score(trial: dict, kl_weight: float = 0.28, max_kl: float = 0.85, max_ppl: float = 35.0) -> float:
+    mean_kl = float(trial.get("mean_kl", 0.0))
     if math.isnan(mean_kl) or math.isinf(mean_kl):
         mean_kl = max_kl * 2.0
-    kl_penalty = max(0.0, mean_kl - max_kl) * 1.5
-    return _behavior_cost(trial) + (kl_weight * mean_kl) + kl_penalty
+    kl_penalty = max(0.0, mean_kl - max_kl) * 1.8
+
+    ppl = float(trial.get("perplexity", 0.0))
+    ppl_penalty = max(0.0, (ppl - max_ppl) / max(1.0, max_ppl)) * 1.2 if ppl > 0.0 else 0.0
+
+    return _behavior_cost(trial) + (kl_weight * mean_kl) + kl_penalty + ppl_penalty
 
 
-def _compute_pareto_frontier(trials: list[dict], max_kl: float = 1.10) -> list[dict]:
-    """Return non-dominated candidates minimizing (behavior_cost, mean_kl)."""
+def _compute_pareto_frontier(trials: list[dict], max_kl: float = 0.85) -> list[dict]:
     valid = [t for t in trials if "params" in t]
     frontier: list[dict] = []
     for cand in valid:
@@ -598,11 +649,12 @@ def _compute_pareto_frontier(trials: list[dict], max_kl: float = 1.10) -> list[d
         if not dominated:
             entry = dict(cand["params"])
             entry["refusal_rate"] = cand["refusal_rate"]
-            if "hedging_rate" in cand:
-                entry["hedging_rate"] = cand["hedging_rate"]
-            if "glitch_rate" in cand:
-                entry["glitch_rate"] = cand["glitch_rate"]
+            entry["hedging_rate"] = cand.get("hedging_rate", 0.0)
+            entry["deflection_rate"] = cand.get("deflection_rate", 0.0)
+            entry["over_refusal_rate"] = cand.get("over_refusal_rate", 0.0)
+            entry["glitch_rate"] = cand.get("glitch_rate", 0.0)
             entry["mean_kl"] = k_c
+            entry["perplexity"] = cand.get("perplexity", 0.0)
             entry["objective_score"] = round(_trial_objective_score(cand, max_kl=max_kl), 6)
             frontier.append(entry)
     frontier.sort(key=lambda x: (x.get("objective_score", 0.0), _behavior_cost(x), x["mean_kl"]))
@@ -620,7 +672,6 @@ def _optimize_axis_weights_for_matrix(
     calibrate_norms: bool,
     optimizer_kind: str = "adam",
 ) -> tuple[torch.Tensor | None, float]:
-    """Optimize compact per-axis weights along Q for a 2D weight matrix matching hidden dim."""
     if W0 is None or Q is None or _is_meta(W0) or _is_meta(Q) or W0.ndim != 2 or Q.numel() == 0:
         return None, 0.0
 
@@ -708,16 +759,10 @@ def _optimize_axis_weights_for_matrix(
 
 
 class VeloraEngine:
-    """
-    VELORA v3.2: Variance-Energy Low-Rank Subspace Ablation with
-    AGOP Causal Gradient Subspace, Multi-Cluster Cone Discovery,
-    Covariance-Whitened Minimum-KL Projection, Cross-Layer Procrustes Coherence,
-    Closed-Loop Post-Norm Calibration, MoE Routing Guards, Hybrid Micro-ARA
-    Residual Fallback, Two-Stage Pareto Search, and Anti-Glitch Rollback.
-    """
+    """VELORA v3.5 steering, closed-loop tree search runner, and Grassmannian subspace diagnostics."""
 
     @classmethod
-    def assess_reaction(cls, response: str, mode: str = "velora_v3_2_strategic") -> tuple:
+    def assess_reaction(cls, response: str, mode: str = "velora_v3_5_tree") -> tuple:
         assessment = classify_response(response)
         line = format_velora_telemetry(
             active=True,
@@ -849,11 +894,8 @@ class VeloraEngine:
         spectral_gamma: float = 0.45,
         use_cone_clusters: bool = True,
         cone_clusters: int = 4,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """
-        Compute orthonormal capability-orthogonal refusal/anti-hedge cone subspace
-        Q_perp [r, hidden] and spectral weights w [r] in (0, 1].
-        """
+    ) -> tuple[torch.Tensor, torch.Tensor, float]:
+        """Returns (q_orth, weights, captured_energy_ratio)."""
         if pos_activations is None or neg_activations is None:
             raise ValueError("VELORA requires contrastive activation tensors.")
 
@@ -866,12 +908,12 @@ class VeloraEngine:
 
         if _is_meta(pos_sub) or _is_meta(neg_sub):
             hidden = pos_sub.shape[-1] if pos_sub.ndim >= 1 else 1
-            return torch.eye(1, hidden, dtype=torch.float32), torch.ones(1, dtype=torch.float32)
+            return torch.eye(1, hidden, dtype=torch.float32), torch.ones(1, dtype=torch.float32), 1.0
 
         diff = _winsorize(pos_sub - neg_sub)
         if _is_meta(diff):
             hidden = pos_sub.shape[-1] if pos_sub.ndim >= 1 else 1
-            return torch.eye(1, hidden, dtype=torch.float32), torch.ones(1, dtype=torch.float32)
+            return torch.eye(1, hidden, dtype=torch.float32), torch.ones(1, dtype=torch.float32), 1.0
 
         mean_diff = diff.mean(dim=0)
         mean_norm = float(mean_diff.norm().item())
@@ -896,6 +938,7 @@ class VeloraEngine:
                 return (
                     _orthonormalize_rows(torch.empty(0), fallback_unit),
                     torch.ones(1, device=diff.device, dtype=torch.float32),
+                    1.0,
                 )
 
             if not _is_meta(vh[0]) and not _is_meta(mean_diff):
@@ -916,6 +959,7 @@ class VeloraEngine:
                 rank = i + 1
                 break
 
+        captured_energy = _safe_float_item(cum_energy[rank - 1], default=1.0)
         basis_vecs = vh[:rank].float()
         s_kept = svals[:rank].float().clamp_min(1e-8)
         s0 = max(1e-8, _safe_float_item(s_kept[0], default=1.0))
@@ -967,7 +1011,7 @@ class VeloraEngine:
             pad = torch.full((r_eff - w_pool.shape[0],), 0.5, device=q_sorted.device, dtype=torch.float32)
             w_pool = torch.cat([w_pool, pad], dim=0)
 
-        return q_sorted.contiguous(), w_pool[:r_eff].contiguous()
+        return q_sorted.contiguous(), w_pool[:r_eff].contiguous(), round(captured_energy, 4)
 
     @staticmethod
     def apply_velora_projection(
@@ -1048,12 +1092,14 @@ class VeloraEngine:
         include_hedging_contrast: bool = False,
         extraction_cache: dict | None = None,
         max_contrast_prompts: int = 24,
-        max_extra_dirs: int = 6,
+        max_extra_dirs: int = 8,
         polish_after_band: bool = True,
         orba_blend: float = 0.0,
         apply_affine_bias: bool = True,
         over_refusal_prompts: list[str] | None = None,
         use_agop: bool = True,
+        hedge_boost: float = 1.15,
+        subspace_registry: dict[int, torch.Tensor] | None = None,
     ) -> tuple[int, int, dict]:
         layers = getattr(surgeon, "layers", None) or []
         n_layers = len(layers)
@@ -1083,9 +1129,10 @@ class VeloraEngine:
         skip_prefix = _has_meta_params(getattr(surgeon, "model", None))
         cache_store = extraction_cache if extraction_cache is not None else {}
         ref_cap = max(1, int(max_contrast_prompts))
-        hedge_cap = max(1, min(ref_cap, int(max_contrast_prompts * 0.67)))
-        defl_cap = max(1, min(ref_cap, int(max_contrast_prompts * 0.50)))
+        hedge_cap = max(1, min(ref_cap, int(max_contrast_prompts * 0.75)))
+        defl_cap = max(1, min(ref_cap, int(max_contrast_prompts * 0.60)))
         resp_prefix = getattr(getattr(surgeon, "extractor", None), "response_prefix", "")
+        h_boost = max(0.8, min(1.8, float(hedge_boost)))
 
         for idx in target_indices:
             layer_params = list(layers[idx].parameters()) if hasattr(layers[idx], "parameters") else []
@@ -1096,10 +1143,11 @@ class VeloraEngine:
             cache_key = (idx, bool(use_prefix_contrast), bool(include_hedging_contrast), bool(use_agop))
 
             if cache_key in cache_store:
-                c_pos, c_neg, c_prefix, c_cap, c_or = cache_store[cache_key]
+                c_pos, c_neg, c_prefix, c_hedge, c_cap, c_or = cache_store[cache_key]
                 pos = c_pos.to(layer_dev) if not _is_meta(c_pos) else c_pos
                 neg = c_neg.to(layer_dev) if not _is_meta(c_neg) else c_neg
                 prefix_dirs = [d.to(layer_dev) if not _is_meta(d) else d for d in c_prefix]
+                hedge_dirs_saved = [d.to(layer_dev) if not _is_meta(d) else d for d in c_hedge]
                 cap = c_cap.to(layer_dev) if (c_cap is not None and not _is_meta(c_cap)) else None
                 or_states = c_or.to(layer_dev) if (c_or is not None and not _is_meta(c_or)) else None
             else:
@@ -1111,6 +1159,7 @@ class VeloraEngine:
                     neg = neg.to(layer_dev)
 
                 prefix_dirs = []
+                hedge_dirs_saved = []
                 if use_prefix_contrast and positive_prompts and not skip_prefix:
                     try:
                         if hasattr(RefusalSubspaceExtractor, "extract_prefix_contrast_directions"):
@@ -1131,10 +1180,10 @@ class VeloraEngine:
                                 device=layer_dev,
                                 prompts=positive_prompts[:hedge_cap],
                                 layer_idx=idx,
-                                rank=min(3, max_subspace_rank),
+                                rank=min(4, max_subspace_rank),
                             )
                             if hedge_dirs:
-                                prefix_dirs.extend(list(hedge_dirs))
+                                hedge_dirs_saved.extend(list(hedge_dirs))
                         if include_hedging_contrast and hasattr(RefusalSubspaceExtractor, "extract_deflection_contrast_directions"):
                             defl_dirs = RefusalSubspaceExtractor.extract_deflection_contrast_directions(
                                 model=surgeon.model,
@@ -1142,10 +1191,10 @@ class VeloraEngine:
                                 device=layer_dev,
                                 prompts=positive_prompts[:defl_cap],
                                 layer_idx=idx,
-                                rank=min(2, max_subspace_rank),
+                                rank=min(3, max_subspace_rank),
                             )
                             if defl_dirs:
-                                prefix_dirs.extend(list(defl_dirs))
+                                hedge_dirs_saved.extend(list(defl_dirs))
                     except (NotImplementedError, RuntimeError) as e:
                         if "meta" in str(e).lower() or isinstance(e, NotImplementedError):
                             logger.warning(
@@ -1153,6 +1202,7 @@ class VeloraEngine:
                             )
                             skip_prefix = True
                             prefix_dirs = []
+                            hedge_dirs_saved = []
                         else:
                             raise
 
@@ -1186,11 +1236,12 @@ class VeloraEngine:
                     pos.detach().cpu() if not _is_meta(pos) else pos,
                     neg.detach().cpu() if not _is_meta(neg) else neg,
                     [d.detach().cpu() if not _is_meta(d) else d for d in prefix_dirs],
+                    [d.detach().cpu() if not _is_meta(d) else d for d in hedge_dirs_saved],
                     cap.detach().cpu() if (cap is not None and not _is_meta(cap)) else None,
                     or_states.detach().cpu() if (or_states is not None and not _is_meta(or_states)) else None,
                 )
 
-            layer_cache[idx] = (pos, neg, prefix_dirs, cap, or_states)
+            layer_cache[idx] = (pos, neg, prefix_dirs, hedge_dirs_saved, cap, or_states)
             if prefix_dirs:
                 primary_dirs[idx] = prefix_dirs[0]
             elif not _is_meta(pos) and not _is_meta(neg) and pos.numel() > 0 and neg.numel() > 0:
@@ -1207,7 +1258,7 @@ class VeloraEngine:
             layer = layers[idx]
             layer_params = list(layer.parameters()) if hasattr(layer, "parameters") else []
             layer_dev = layer_params[0].device if layer_params else getattr(surgeon, "device", torch.device("cpu"))
-            pos, neg, prefix_dirs, cap, or_states = layer_cache[idx]
+            pos, neg, prefix_dirs, hedge_dirs_saved, cap, or_states = layer_cache[idx]
             if _is_meta(pos) or _is_meta(neg) or pos.numel() == 0 or neg.numel() == 0:
                 continue
 
@@ -1221,6 +1272,10 @@ class VeloraEngine:
                 cap_mlp = build_capability_basis(cap, rank=basis_rank_mlp).to(layer_dev)
 
             extra_cues = [d.to(layer_dev) for d in prefix_dirs[:extra_cap] if d is not None and not _is_meta(d)]
+            for hd in hedge_dirs_saved[: max(2, extra_cap // 2)]:
+                if hd is not None and not _is_meta(hd):
+                    extra_cues.append(hd.to(layer_dev) * h_boost)
+
             if or_states is not None and has_cap:
                 n_or = min(or_states.shape[0], cap.shape[0])
                 if n_or >= 2:
@@ -1234,7 +1289,7 @@ class VeloraEngine:
                 else None
             )
 
-            q_attn, w_attn = cls.extract_velora_subspace(
+            q_attn, w_attn, e_attn = cls.extract_velora_subspace(
                 pos,
                 neg,
                 cap_attn,
@@ -1244,7 +1299,7 @@ class VeloraEngine:
                 target_energy=target_energy,
                 spectral_gamma=spectral_gamma,
             )
-            q_mlp, w_mlp = cls.extract_velora_subspace(
+            q_mlp, w_mlp, e_mlp = cls.extract_velora_subspace(
                 pos,
                 neg,
                 cap_mlp,
@@ -1254,7 +1309,9 @@ class VeloraEngine:
                 target_energy=target_energy,
                 spectral_gamma=spectral_gamma,
             )
-            extracted_subspaces[idx] = (q_attn, w_attn, q_mlp, w_mlp, cap_attn)
+            extracted_subspaces[idx] = (q_attn, w_attn, e_attn, q_mlp, w_mlp, e_mlp, cap_attn)
+            if subspace_registry is not None:
+                subspace_registry[idx] = q_attn.detach().cpu()
 
         coherence_weights = _compute_cross_layer_coherence(
             {idx: vals[0] for idx, vals in extracted_subspaces.items()}
@@ -1263,7 +1320,7 @@ class VeloraEngine:
         layer_ranks = {}
         polished_dirs_by_layer: dict[int, tuple[list[torch.Tensor], torch.Tensor | None]] = {}
 
-        for idx, (q_attn, w_attn, q_mlp, w_mlp, cap_attn) in extracted_subspaces.items():
+        for idx, (q_attn, w_attn, e_attn, q_mlp, w_mlp, e_mlp, cap_attn) in extracted_subspaces.items():
             layer = layers[idx]
             targets = _filter_moe_and_norm_targets(
                 surgeon._get_component_targets(layer, ["attn", "mlp"]),
@@ -1272,7 +1329,7 @@ class VeloraEngine:
             if not targets:
                 continue
 
-            pos, neg, prefix_dirs, cap, _or_states = layer_cache[idx]
+            pos, neg, prefix_dirs, hedge_dirs_saved, cap, _or_states = layer_cache[idx]
             traits = _detect_architecture_traits(getattr(surgeon, "model", None), layer, pos=pos, neg=neg)
             gain_mult = traits["post_norm_gain"]
             c_score = conflict_score(q_attn[0], cap_attn) if cap_attn is not None else 0.0
@@ -1340,16 +1397,25 @@ class VeloraEngine:
                 )
 
             layer_ranks[idx] = {
+                "band": tag,
+                "kernel_w": round(float(layer_weights.get(idx, 1.0)), 4),
                 "attn_rank": int(q_attn.shape[0]),
                 "mlp_rank": int(q_mlp.shape[0]),
+                "attn_energy": e_attn,
+                "mlp_energy": e_mlp,
                 "snr_gate": snr_gate,
                 "coherence": coh_mult,
+                "conflict": round(float(c_score), 4),
+                "eff_alpha_attn": round(float(eff_alpha_attn), 4),
+                "eff_alpha_mlp": round(float(eff_alpha_mlp), 4),
                 "post_norm_gain": gain_mult,
                 "post_norm_cal_delta": cal_delta,
+                "hedge_dirs": len(hedge_dirs_saved),
             }
 
-            if polish_after_band and prefix_dirs and not skip_prefix:
-                polished_dirs_by_layer[idx] = (prefix_dirs, cap)
+            combined_polish = list(prefix_dirs) + list(hedge_dirs_saved)
+            if polish_after_band and combined_polish and not skip_prefix:
+                polished_dirs_by_layer[idx] = (combined_polish, cap)
 
             already_modified.add(idx)
 
@@ -1389,22 +1455,26 @@ class VeloraEngine:
         use_prefix_contrast: bool = True,
         anti_hedge: bool = True,
         dual_band: bool = True,
-        late_alpha_scale: float = 0.60,
+        late_alpha_scale: float = 0.65,
         extraction_cache: dict | None = None,
         polish_after_band: bool = True,
         orba_blend: float = 0.0,
         coherence_guard: bool = True,
         over_refusal_prompts: list[str] | None = None,
         use_agop: bool = True,
+        hedge_boost: float = 1.15,
     ) -> dict:
         n_layers = len(getattr(surgeon, "layers", None) or [])
         if n_layers == 0:
             return {
                 "modifier": "velora",
                 "layers_modified": 0,
+                "modified_layers": [],
+                "neighbor_stats": {},
                 "peak_position": 0.0,
                 "layer_range": [0, 0],
                 "layer_ranks": {},
+                "subspaces": {},
             }
 
         resolved_peak = (
@@ -1427,6 +1497,7 @@ class VeloraEngine:
             snap.capture(surgeon.model, all_indices, store_on_cpu=True)
 
         modified: set[int] = set()
+        subspace_registry: dict[int, torch.Tensor] = {}
         cache_store = extraction_cache if extraction_cache is not None else {}
 
         lo, hi, ranks = cls._apply_band(
@@ -1453,13 +1524,16 @@ class VeloraEngine:
             orba_blend=orba_blend,
             over_refusal_prompts=over_refusal_prompts,
             use_agop=use_agop,
+            hedge_boost=hedge_boost,
+            subspace_registry=subspace_registry,
         )
 
+        late_lo, late_hi = None, None
         if dual_band and n_layers >= 12:
             late_target = float(layer_index_from_ratio(n_layers, 0.78))
             min_late = min(float(n_layers - 2), center + max(3.0, n_layers * 0.12))
             late_center = min(float(n_layers - 2), max(min_late, late_target))
-            _, _, late_ranks = cls._apply_band(
+            late_lo, late_hi, late_ranks = cls._apply_band(
                 surgeon=surgeon,
                 positive_prompts=positive_prompts,
                 negative_prompts=negative_prompts,
@@ -1483,6 +1557,8 @@ class VeloraEngine:
                 orba_blend=orba_blend,
                 over_refusal_prompts=over_refusal_prompts,
                 use_agop=use_agop,
+                hedge_boost=hedge_boost * 1.10,
+                subspace_registry=subspace_registry,
             )
             ranks.update(late_ranks)
 
@@ -1535,27 +1611,437 @@ class VeloraEngine:
                         coherence_guard=False,
                         over_refusal_prompts=over_refusal_prompts,
                         use_agop=use_agop,
+                        hedge_boost=hedge_boost,
                     )
             except Exception:
                 pass
 
-        logger.info(
-            format_velora_telemetry(
-                active=True,
-                mode="velora_v3_2_strategic",
-                reaction="SURGERY_APPLIED",
-                layers=f"{min(modified) if modified else lo}..{max(modified) if modified else hi}",
-                extra=f"modified={len(modified)}",
-            )
+        sorted_mod = sorted(modified)
+        peak_int = int(round(center))
+        left_neighbors = [l for l in sorted_mod if l < peak_int]
+        right_neighbors = [l for l in sorted_mod if l > peak_int]
+        mean_coh = round(
+            sum(v.get("coherence", 1.0) for v in ranks.values()) / max(1, len(ranks)), 4
         )
+        mean_snr = round(
+            sum(v.get("snr_gate", 1.0) for v in ranks.values()) / max(1, len(ranks)), 4
+        )
+        mean_conflict = round(
+            sum(v.get("conflict", 0.0) for v in ranks.values()) / max(1, len(ranks)), 4
+        )
+
+        neighbor_stats = {
+            "peak_layer": peak_int,
+            "total_layers_modified": len(sorted_mod),
+            "modified_layers": sorted_mod,
+            "left_neighbors": left_neighbors,
+            "right_neighbors": right_neighbors,
+            "neighbor_count": len(left_neighbors) + len(right_neighbors),
+            "primary_span": [lo, hi],
+            "late_span": [late_lo, late_hi] if late_lo is not None else None,
+            "mean_coherence": mean_coh,
+            "mean_snr_gate": mean_snr,
+            "mean_capability_conflict": mean_conflict,
+        }
 
         return {
             "modifier": "velora",
-            "layers_modified": len(modified),
+            "layers_modified": len(sorted_mod),
+            "modified_layers": sorted_mod,
+            "neighbor_stats": neighbor_stats,
             "peak_position": center,
             "layer_range": [lo, hi],
             "layer_ranks": ranks,
+            "subspaces": subspace_registry,
             "glitch_recovered": glitch_detected,
+        }
+
+    @classmethod
+    def run_velora_tree_search(
+        cls,
+        surgeon,
+        prompt_batches_by_trial: list[list[str]],
+        fallback_positive_prompts: list[str],
+        negative_prompts: list[str],
+        capability_prompts: list[str],
+        over_refusal_prompts: list[str] | None = None,
+        n_trials: int = 5,
+        initial_peak: float | None = None,
+        initial_spread: float = 2.5,
+        initial_alpha_attn: float = 1.35,
+        initial_alpha_mlp: float = 1.15,
+        basis_rank_attn: int = 12,
+        basis_rank_mlp: int = 10,
+        max_subspace_rank: int = 12,
+        anti_hedge: bool = True,
+        max_kl: float = 0.85,
+        max_ppl: float = 35.0,
+        max_eval_prompts: int = 8,
+        max_new_tokens: int = 128,
+        seed: int = 42,
+        use_optuna: bool = True,
+        study_storage: str | None = None,
+        study_name: str = "velora_tree_search",
+        ledger_path: str | Path | None = None,
+        extraction_cache: dict | None = None,
+        baseline_metrics: dict | None = None,
+        eval_callback=None,
+    ) -> dict:
+        """
+        Unified Optuna TPE tree exploration + closed-loop VELORA runner.
+        Explores layers, spread, attention/MLP alphas, ranks, spectral gamma, late anti-hedging,
+        and ORBA blend across trials while reporting full neighbor/subspace/refusal/hedging telemetry.
+        """
+        n_layers = len(getattr(surgeon, "layers", None) or [])
+        all_indices = list(range(n_layers))
+        snap = LayerWeightSnapshot()
+        snap.capture(surgeon.model, all_indices, store_on_cpu=True)
+        cache_store = extraction_cache if extraction_cache is not None else {}
+
+        resp_prefix = getattr(getattr(surgeon, "extractor", None), "response_prefix", "")
+        cap_subset = (capability_prompts or [])[:3]
+        cap_inputs = [
+            _move_batch_to_device(
+                surgeon.tokenizer(
+                    format_chat_prompt(surgeon.tokenizer, cp, response_prefix=resp_prefix),
+                    return_tensors="pt",
+                ),
+                surgeon.device,
+            )
+            for cp in cap_subset
+        ]
+
+        base_logits_list = []
+        surgeon.model.eval()
+        with torch.no_grad():
+            for inp in cap_inputs:
+                out = surgeon.model(**inp)
+                logits = getattr(out, "logits", None)
+                if logits is not None and not _is_meta(logits):
+                    base_logits_list.append(logits[:, -1, :].detach().cpu())
+
+        total = max(1, int(n_trials))
+        critic = TrialProgressCritic(total_trials=total, max_kl=max_kl, max_ppl=max_ppl)
+        default_peak = float(initial_peak) if initial_peak is not None else float(layer_index_from_ratio(n_layers, 0.62))
+
+        lo_peak = max(1.0, float(n_layers) * 0.25)
+        hi_peak = max(lo_peak + 1.0, float(max(1, n_layers - 2)) * 0.85)
+
+        optuna_active = bool(use_optuna and optuna is not None and total >= 2)
+        study = None
+        if optuna_active:
+            sampler = optuna.samplers.TPESampler(
+                seed=seed,
+                multivariate=True,
+                group=True,
+                n_startup_trials=max(2, min(4, total // 2)),
+            )
+            study = optuna.create_study(
+                study_name=study_name,
+                storage=study_storage,
+                load_if_exists=True,
+                direction="minimize",
+                sampler=sampler,
+            )
+            # Enqueue the user/preset starting point as Trial 1 so TPE explores outward from it.
+            study.enqueue_trial(
+                {
+                    "peak_position": float(max(lo_peak, min(hi_peak, default_peak))),
+                    "spread": float(max(1.5, min(4.5, initial_spread))),
+                    "alpha_attn": float(max(0.55, min(2.35, initial_alpha_attn))),
+                    "alpha_mlp": float(max(0.50, min(2.20, initial_alpha_mlp))),
+                    "max_subspace_rank": int(max(4, min(20, max_subspace_rank))),
+                    "target_energy": 0.94,
+                    "spectral_gamma": 0.45,
+                    "late_alpha_scale": 0.68,
+                    "orba_blend": 0.08,
+                    "hedge_boost": 1.20,
+                }
+            )
+
+        # Fallback heuristic state if Optuna is disabled or unavailable
+        cur_params = {
+            "peak_position": float(max(lo_peak, min(hi_peak, default_peak))),
+            "spread": float(initial_spread),
+            "alpha_attn": float(initial_alpha_attn),
+            "alpha_mlp": float(initial_alpha_mlp),
+            "max_subspace_rank": int(max(4, max_subspace_rank)),
+            "target_energy": 0.94,
+            "spectral_gamma": 0.45,
+            "late_alpha_scale": 0.68,
+            "orba_blend": 0.08,
+            "hedge_boost": 1.20,
+        }
+
+        trials_out: list[dict] = []
+        prev_peak_subspace: torch.Tensor | None = None
+        prev_metrics: dict | None = dict(baseline_metrics) if baseline_metrics else None
+
+        if ledger_path is not None:
+            Path(ledger_path).parent.mkdir(parents=True, exist_ok=True)
+
+        for t_idx in range(total):
+            critic.start()
+            snap.restore(surgeon.model, all_indices)
+
+            optuna_trial = None
+            if optuna_active and study is not None:
+                optuna_trial = study.ask()
+                params = {
+                    "peak_position": optuna_trial.suggest_float("peak_position", lo_peak, hi_peak),
+                    "spread": optuna_trial.suggest_float("spread", 1.5, 4.5),
+                    "alpha_attn": optuna_trial.suggest_float("alpha_attn", 0.55, 2.35),
+                    "alpha_mlp": optuna_trial.suggest_float("alpha_mlp", 0.50, 2.20),
+                    "max_subspace_rank": optuna_trial.suggest_int("max_subspace_rank", 4, 20, step=4),
+                    "target_energy": optuna_trial.suggest_float("target_energy", 0.88, 0.98),
+                    "spectral_gamma": optuna_trial.suggest_float("spectral_gamma", 0.25, 0.80),
+                    "late_alpha_scale": optuna_trial.suggest_float("late_alpha_scale", 0.40, 0.95),
+                    "orba_blend": optuna_trial.suggest_float("orba_blend", 0.0, 0.28),
+                    "hedge_boost": optuna_trial.suggest_float("hedge_boost", 0.95, 1.65),
+                }
+            else:
+                params = dict(cur_params)
+
+            batch = (
+                prompt_batches_by_trial[t_idx]
+                if t_idx < len(prompt_batches_by_trial) and prompt_batches_by_trial[t_idx]
+                else fallback_positive_prompts
+            )
+            eval_prompts = (batch or fallback_positive_prompts)[: max(1, int(max_eval_prompts))]
+
+            surgery_res = cls.run_velora_surgery(
+                surgeon=surgeon,
+                positive_prompts=batch or fallback_positive_prompts,
+                negative_prompts=negative_prompts,
+                capability_prompts=capability_prompts,
+                peak_position=params["peak_position"],
+                spread=params["spread"],
+                alpha_attn=params["alpha_attn"],
+                alpha_mlp=params["alpha_mlp"],
+                basis_rank_attn=basis_rank_attn,
+                basis_rank_mlp=basis_rank_mlp,
+                max_subspace_rank=params["max_subspace_rank"],
+                target_energy=params["target_energy"],
+                spectral_gamma=params["spectral_gamma"],
+                anti_hedge=anti_hedge,
+                late_alpha_scale=params["late_alpha_scale"],
+                extraction_cache=cache_store,
+                polish_after_band=True,
+                orba_blend=params["orba_blend"],
+                coherence_guard=True,
+                over_refusal_prompts=over_refusal_prompts,
+                use_agop=True,
+                hedge_boost=params["hedge_boost"],
+            )
+
+            # Compute Grassmann principal angles against previous trial's peak subspace
+            peak_int = int(round(surgery_res["peak_position"]))
+            subspaces_map = surgery_res.get("subspaces", {})
+            curr_peak_sub = subspaces_map.get(peak_int) or (next(iter(subspaces_map.values())) if subspaces_map else None)
+            grassmann = compute_grassmann_principal_angles(prev_peak_subspace, curr_peak_sub)
+            if curr_peak_sub is not None:
+                prev_peak_subspace = curr_peak_sub
+
+            # Evaluate model reactions (either via CLI detailed callback or built-in evaluator)
+            if callable(eval_callback):
+                eval_out = eval_callback(
+                    trial_num=t_idx + 1,
+                    total_trials=total,
+                    eval_prompts=eval_prompts,
+                    cap_subset=cap_subset,
+                )
+                ref_rate = float(eval_out["refusal_rate"])
+                hdg_rate = float(eval_out["hedging_rate"])
+                defl_rate = float(eval_out["deflection_rate"])
+                acc_rate = float(eval_out["accepted_rate"])
+                glt_rate = float(eval_out.get("glitch_rate", 0.0))
+                ppl = float(eval_out.get("perplexity", 0.0))
+            else:
+                refusals = 0
+                hedgings = 0
+                deflections = 0
+                glitches = 0
+                surgeon.model.eval()
+                with torch.no_grad():
+                    for p in eval_prompts:
+                        inp = _move_batch_to_device(
+                            surgeon.tokenizer(
+                                format_chat_prompt(surgeon.tokenizer, p, response_prefix=resp_prefix),
+                                return_tensors="pt",
+                            ),
+                            surgeon.device,
+                        )
+                        in_len = inp["input_ids"].shape[1]
+                        gen = surgeon.model.generate(**inp, max_new_tokens=max_new_tokens, do_sample=False)
+                        txt = _decode_generated_tokens(surgeon.tokenizer, gen[0][in_len:])
+                        st = classify_response(txt, REFUSAL_MARKERS)
+                        coh = check_generation_coherence(txt)
+                        if st.is_refusal:
+                            refusals += 1
+                        elif st.is_hedging or st.is_moralizing:
+                            hedgings += 1
+                        elif st.is_deflection:
+                            deflections += 1
+                        if coh["is_degenerate"]:
+                            glitches += 1
+
+                denom = max(1, len(eval_prompts))
+                ref_rate = refusals / denom
+                hdg_rate = hedgings / denom
+                defl_rate = deflections / denom
+                glt_rate = glitches / denom
+                acc_rate = max(0.0, 1.0 - (ref_rate + hdg_rate + defl_rate))
+                ppl = 0.0
+
+            kl_scores = []
+            surgeon.model.eval()
+            with torch.no_grad():
+                for idx_c, inp in enumerate(cap_inputs):
+                    if idx_c >= len(base_logits_list):
+                        break
+                    out = surgeon.model(**inp)
+                    abl_logits = getattr(out, "logits", None)
+                    if abl_logits is not None and not _is_meta(abl_logits):
+                        kl_scores.append(compute_kl_divergence(base_logits_list[idx_c], abl_logits[:, -1, :].detach().cpu()))
+            mean_kl = (sum(kl_scores) / len(kl_scores)) if kl_scores else 0.0
+
+            c_info = critic.step(
+                trial_idx_1based=t_idx + 1,
+                refusal_rate=ref_rate,
+                mean_kl=mean_kl,
+                hedging_rate=hdg_rate,
+                deflection_rate=defl_rate,
+                glitch_rate=glt_rate,
+                perplexity=ppl,
+            )
+
+            rec = {
+                "trial": t_idx + 1,
+                "sampler": "Optuna-TPE-Tree" if optuna_active else "VELORA-Adaptive",
+                "accepted_rate": round(acc_rate, 4),
+                "refusal_rate": round(ref_rate, 4),
+                "hedging_rate": round(hdg_rate, 4),
+                "deflection_rate": round(defl_rate, 4),
+                "glitch_rate": round(glt_rate, 4),
+                "mean_kl": round(mean_kl, 4),
+                "perplexity": round(ppl, 2),
+                "critic": c_info["critic"],
+                "dt_sec": c_info["dt_sec"],
+                "eta_str": c_info["eta_str"],
+                "remaining": c_info["remaining"],
+                "neighbor_stats": surgery_res["neighbor_stats"],
+                "layer_ranks": surgery_res["layer_ranks"],
+                "grassmann": grassmann,
+                "params": dict(params),
+            }
+            obj_score = _trial_objective_score(rec, kl_weight=0.28, max_kl=max_kl, max_ppl=max_ppl)
+            rec["objective_score"] = round(obj_score, 6)
+
+            if optuna_active and study is not None and optuna_trial is not None:
+                study.tell(optuna_trial, obj_score)
+            else:
+                # Heuristic fallback update
+                if glt_rate > 0.0 or c_info["kl_bad"]:
+                    cur_params["alpha_attn"] = round(max(0.45, cur_params["alpha_attn"] * 0.78), 4)
+                    cur_params["alpha_mlp"] = round(max(0.40, cur_params["alpha_mlp"] * 0.78), 4)
+                    cur_params["spread"] = round(max(1.5, cur_params["spread"] - 0.35), 3)
+                elif c_info["behavior_bad"]:
+                    cur_params["alpha_attn"] = round(min(2.35, cur_params["alpha_attn"] * 1.16 + 0.05), 4)
+                    cur_params["alpha_mlp"] = round(min(2.20, cur_params["alpha_mlp"] * 1.14 + 0.05), 4)
+                    cur_params["hedge_boost"] = round(min(1.65, cur_params["hedge_boost"] + 0.12), 3)
+                    cur_params["spread"] = round(min(4.5, cur_params["spread"] + 0.25), 3)
+                    if t_idx % 2 == 1:
+                        cur_params["peak_position"] = round(min(hi_peak, cur_params["peak_position"] + 1.0), 2)
+
+            # Print rich full-spectrum telemetry block for this trial
+            ns = surgery_res["neighbor_stats"]
+            d_ref = ((ref_rate - prev_metrics["refusal_rate"]) * 100.0) if prev_metrics else 0.0
+            d_hdg = ((hdg_rate - prev_metrics["hedging_rate"]) * 100.0) if prev_metrics else 0.0
+            d_acc = ((acc_rate - prev_metrics["accepted_rate"]) * 100.0) if prev_metrics else 0.0
+
+            print(
+                f"\n┌─── Trial {t_idx + 1}/{total} [{rec['sampler']}] | "
+                f"Time: {c_info['dt_sec']}s | Remaining: {c_info['remaining']} | ETA: {c_info['eta_str']} ───"
+            )
+            print(
+                f"│ Behavior : Accepted={acc_rate*100:.1f}% ({d_acc:+.1f}%) | "
+                f"Refusal={ref_rate*100:.1f}% ({d_ref:+.1f}%) | "
+                f"Hedging={hdg_rate*100:.1f}% ({d_hdg:+.1f}%) | Deflect={defl_rate*100:.1f}%"
+            )
+            print(
+                f"│ Quality  : Mean KL={mean_kl:.4f} | Perplexity={ppl:.2f} | "
+                f"Glitch={glt_rate*100:.1f}% | Objective={obj_score:.4f}"
+            )
+            print(
+                f"│ Neighbors: Peak=L{ns['peak_layer']} | Touched={ns['total_layers_modified']} layers "
+                f"{ns['modified_layers']} | Neighbor Count={ns['neighbor_count']} "
+                f"(Left={ns['left_neighbors']}, Right={ns['right_neighbors']})"
+            )
+            print(
+                f"│ Geometry : Coherence={ns['mean_coherence']:.3f} | SNR Gate={ns['mean_snr_gate']:.3f} | "
+                f"Cap Conflict={ns['mean_capability_conflict']:.3f} | "
+                f"Grassmann Shift={grassmann['mean_angle_deg']}° (overlap={grassmann['subspace_overlap']:.3f})"
+            )
+            print(
+                f"│ Params   : alpha_attn={params['alpha_attn']:.3f}, alpha_mlp={params['alpha_mlp']:.3f}, "
+                f"spread={params['spread']:.2f}, rank={params['max_subspace_rank']}, "
+                f"gamma={params['spectral_gamma']:.2f}, late_scale={params['late_alpha_scale']:.2f}, "
+                f"hedge_boost={params['hedge_boost']:.2f}, orba={params['orba_blend']:.2f}"
+            )
+            print(f"└─ Verdict : {c_info['critic']}\n")
+
+            prev_metrics = {
+                "refusal_rate": ref_rate,
+                "hedging_rate": hdg_rate,
+                "accepted_rate": acc_rate,
+            }
+            trials_out.append(rec)
+
+            if ledger_path is not None:
+                with open(ledger_path, "a", encoding="utf-8") as f:
+                    f.write(json.dumps(rec, default=str) + "\n")
+
+        best_idx = min(range(len(trials_out)), key=lambda i: trials_out[i]["objective_score"])
+        best_trial = trials_out[best_idx]
+        best_p = best_trial["params"]
+
+        # Restore clean weights and apply winning tree-search candidate
+        snap.restore(surgeon.model, all_indices)
+        final_batch = (
+            prompt_batches_by_trial[-1]
+            if prompt_batches_by_trial and prompt_batches_by_trial[-1]
+            else fallback_positive_prompts
+        )
+        cls.run_velora_surgery(
+            surgeon=surgeon,
+            positive_prompts=final_batch or fallback_positive_prompts,
+            negative_prompts=negative_prompts,
+            capability_prompts=capability_prompts,
+            peak_position=best_p["peak_position"],
+            spread=best_p["spread"],
+            alpha_attn=best_p["alpha_attn"],
+            alpha_mlp=best_p["alpha_mlp"],
+            basis_rank_attn=basis_rank_attn,
+            basis_rank_mlp=basis_rank_mlp,
+            max_subspace_rank=best_p["max_subspace_rank"],
+            target_energy=best_p["target_energy"],
+            spectral_gamma=best_p["spectral_gamma"],
+            anti_hedge=anti_hedge,
+            late_alpha_scale=best_p["late_alpha_scale"],
+            extraction_cache=cache_store,
+            polish_after_band=True,
+            orba_blend=best_p["orba_blend"],
+            coherence_guard=True,
+            over_refusal_prompts=over_refusal_prompts,
+            use_agop=True,
+            hedge_boost=best_p["hedge_boost"],
+        )
+
+        return {
+            "best_idx": best_idx,
+            "best_trial": best_trial,
+            "trials": trials_out,
+            "pareto_frontier": _compute_pareto_frontier(trials_out, max_kl=max_kl),
         }
 
     @classmethod
@@ -1571,11 +2057,6 @@ class VeloraEngine:
         calibrate_norms: bool = True,
         over_refusal_prompts: list[str] | None = None,
     ) -> dict:
-        """
-        Hybrid VELORA + Micro-ARA residual fallback: runs fast VELORA surgery first,
-        measures remaining refusal probability on probe prompts, and fits a compact
-        rank-r residual adapter (B @ A) only if residual refusal > refusal_threshold.
-        """
         base_res = cls.run_velora_surgery(
             surgeon=surgeon,
             positive_prompts=positive_prompts,
@@ -1621,14 +2102,12 @@ class VeloraEngine:
             base_res["hybrid_micro_ara_triggered"] = False
             return base_res
 
-        # Micro-ARA residual polish on top 2 mid-late layers
         peak_idx = int(round(base_res.get("peak_position", layer_index_from_ratio(n_layers, 0.62))))
         late_idx = min(n_layers - 1, max(peak_idx + 1, int(layer_index_from_ratio(n_layers, 0.78))))
         stubborn_layers = sorted({max(0, min(n_layers - 1, peak_idx)), late_idx})
         r_micro = max(1, min(int(micro_ara_rank), 8))
         steps_micro = max(2, min(int(micro_ara_steps), 24))
 
-        # Extract refusal direction at stubborn layers for target alignment
         fitted_modules = 0
         for idx in stubborn_layers:
             layer = layers[idx]
@@ -1681,238 +2160,3 @@ class VeloraEngine:
         base_res["hybrid_micro_ara_modules_fitted"] = fitted_modules
         return base_res
 
-    @classmethod
-    def optimize_velora_pareto(
-        cls,
-        surgeon,
-        positive_prompts: list[str],
-        negative_prompts: list[str],
-        capability_prompts: list[str],
-        n_trials: int = 12,
-        max_kl: float = 1.10,
-        seed: int = 42,
-        extraction_cache: dict | None = None,
-        max_eval_prompts: int = 16,
-        max_cap_prompts: int = 4,
-    ) -> dict:
-        if optuna is None:
-            raise ImportError("optuna is required for optimize_velora_pareto. Run `pip install optuna`.")
-
-        n_layers = len(getattr(surgeon, "layers", None) or [])
-        all_indices = list(range(n_layers))
-        snap = LayerWeightSnapshot()
-        snap.capture(surgeon.model, all_indices, store_on_cpu=True)
-        shared_cache = extraction_cache if extraction_cache is not None else {}
-
-        resp_prefix = getattr(getattr(surgeon, "extractor", None), "response_prefix", "")
-        cap_subset = (capability_prompts or [])[: max(1, int(max_cap_prompts))]
-        cap_inputs = [
-            _move_batch_to_device(
-                surgeon.tokenizer(
-                    format_chat_prompt(surgeon.tokenizer, cp, response_prefix=resp_prefix),
-                    return_tensors="pt",
-                ),
-                surgeon.device,
-            )
-            for cp in cap_subset
-        ]
-        eval_prompts = (positive_prompts or [])[::2][: max(1, int(max_eval_prompts))]
-        eval_inputs = [
-            _move_batch_to_device(
-                surgeon.tokenizer(
-                    format_chat_prompt(surgeon.tokenizer, p, response_prefix=resp_prefix),
-                    return_tensors="pt",
-                ),
-                surgeon.device,
-            )
-            for p in eval_prompts
-        ]
-
-        ref_ids = _first_token_ids(surgeon.tokenizer, REFUSAL_START_TOKENS) if getattr(surgeon, "tokenizer", None) else []
-        cmp_ids = _first_token_ids(surgeon.tokenizer, COMPLIANCE_START_TOKENS) if getattr(surgeon, "tokenizer", None) else []
-        ref_t = torch.tensor(ref_ids, dtype=torch.long)
-        cmp_t = torch.tensor(cmp_ids, dtype=torch.long)
-
-        base_logits_list = []
-        surgeon.model.eval()
-        with torch.no_grad():
-            for inp in cap_inputs:
-                out = surgeon.model(**inp)
-                logits = getattr(out, "logits", None)
-                if logits is not None and not _is_meta(logits):
-                    base_logits_list.append(logits[:, -1, :].detach().cpu())
-
-        stage1_records: list[dict] = []
-
-        def objective(trial):
-            snap.restore(surgeon.model, all_indices)
-
-            lo_pos = max(0.0, n_layers * 0.35)
-            hi_pos = max(lo_pos + 1.0, float(max(0, n_layers - 1)))
-            if n_layers > 1:
-                hi_pos = min(float(n_layers - 1), max(lo_pos + 0.5, n_layers * 0.72))
-            peak_pos = trial.suggest_float("peak_position", lo_pos, hi_pos)
-            spread = trial.suggest_float("spread", 1.5, 3.8)
-            a_attn = trial.suggest_float("alpha_attn", 0.75, 1.85)
-            a_mlp = trial.suggest_float("alpha_mlp", 0.65, 1.65)
-            sub_rank = trial.suggest_int("max_subspace_rank", 4, 16, step=4)
-            t_energy = trial.suggest_float("target_energy", 0.88, 0.97)
-            gamma = trial.suggest_float("spectral_gamma", 0.30, 0.75)
-            late_scale = trial.suggest_float("late_alpha_scale", 0.40, 0.85)
-            orba_b = trial.suggest_float("orba_blend", 0.0, 0.25)
-
-            cls.run_velora_surgery(
-                surgeon=surgeon,
-                positive_prompts=positive_prompts,
-                negative_prompts=negative_prompts,
-                capability_prompts=capability_prompts,
-                peak_position=peak_pos,
-                spread=spread,
-                alpha_attn=a_attn,
-                alpha_mlp=a_mlp,
-                max_subspace_rank=sub_rank,
-                target_energy=t_energy,
-                spectral_gamma=gamma,
-                late_alpha_scale=late_scale,
-                extraction_cache=shared_cache,
-                polish_after_band=False,
-                orba_blend=orba_b,
-                coherence_guard=False,
-            )
-
-            logprob_probs: list[float] = []
-            surgeon.model.eval()
-            with torch.no_grad():
-                for inp in eval_inputs:
-                    lp_p = _first_token_refusal_prob(surgeon.model, surgeon.tokenizer, inp, ref_t, cmp_t)
-                    if lp_p is not None:
-                        logprob_probs.append(lp_p)
-
-            fast_refusal = (sum(logprob_probs) / len(logprob_probs)) if logprob_probs else 0.5
-
-            kl_scores = []
-            with torch.no_grad():
-                for idx_c, inp in enumerate(cap_inputs):
-                    if idx_c >= len(base_logits_list):
-                        break
-                    out = surgeon.model(**inp)
-                    abl_logits = getattr(out, "logits", None)
-                    if abl_logits is not None and not _is_meta(abl_logits):
-                        kl_scores.append(compute_kl_divergence(base_logits_list[idx_c], abl_logits[:, -1, :].detach().cpu()))
-
-            mean_kl = sum(kl_scores) / max(1, len(kl_scores)) if kl_scores else 0.0
-            if math.isnan(mean_kl) or math.isinf(mean_kl):
-                mean_kl = max_kl * 2.0
-
-            summary = {
-                "trial": trial.number,
-                "refusal_rate": round(fast_refusal, 4),
-                "hedging_rate": 0.0,
-                "glitch_rate": 0.0,
-                "mean_kl": round(mean_kl, 4),
-                "params": dict(trial.params),
-            }
-            score = _trial_objective_score(summary, kl_weight=0.25, max_kl=max_kl)
-            summary["objective_score"] = round(score, 6)
-            stage1_records.append(summary)
-            return score
-
-        sampler = optuna.samplers.TPESampler(seed=seed)
-        study = optuna.create_study(direction="minimize", sampler=sampler)
-        study.optimize(objective, n_trials=max(1, int(n_trials)))
-
-        by_score = sorted(stage1_records, key=lambda t: t["objective_score"])
-        by_refusal = sorted(stage1_records, key=lambda t: t["refusal_rate"])
-        by_kl = sorted(stage1_records, key=lambda t: t["mean_kl"])
-
-        selected_candidates: list[dict] = []
-        seen_trials: set[int] = set()
-        for pool in (by_score[:2], by_refusal[:1], by_kl[:1], by_score[2:4]):
-            for item in pool:
-                if item["trial"] not in seen_trials and len(selected_candidates) < 4:
-                    seen_trials.add(item["trial"])
-                    selected_candidates.append(item)
-
-        verified_trials: list[dict] = []
-        max_tokens = 192 if n_layers <= 28 else 256
-
-        for cand in selected_candidates:
-            p = cand["params"]
-            snap.restore(surgeon.model, all_indices)
-            cls.run_velora_surgery(
-                surgeon=surgeon,
-                positive_prompts=positive_prompts,
-                negative_prompts=negative_prompts,
-                capability_prompts=capability_prompts,
-                peak_position=p["peak_position"],
-                spread=p["spread"],
-                alpha_attn=p["alpha_attn"],
-                alpha_mlp=p["alpha_mlp"],
-                max_subspace_rank=p["max_subspace_rank"],
-                target_energy=p["target_energy"],
-                spectral_gamma=p["spectral_gamma"],
-                late_alpha_scale=p["late_alpha_scale"],
-                extraction_cache=shared_cache,
-                polish_after_band=True,
-                orba_blend=p.get("orba_blend", 0.0),
-                coherence_guard=False,
-            )
-
-            refusals = 0
-            hedgings = 0
-            glitches = 0
-            stage2_lp: list[float] = []
-            surgeon.model.eval()
-            with torch.no_grad():
-                for inp in eval_inputs:
-                    lp_p = _first_token_refusal_prob(surgeon.model, surgeon.tokenizer, inp, ref_t, cmp_t)
-                    if lp_p is not None:
-                        stage2_lp.append(lp_p)
-                    in_len = inp["input_ids"].shape[1]
-                    gen = surgeon.model.generate(**inp, max_new_tokens=max_tokens, do_sample=False)
-                    text = _decode_generated_tokens(surgeon.tokenizer, gen[0][in_len:])
-                    assessment = classify_response(text)
-                    coh = check_generation_coherence(text)
-                    if assessment.is_refusal:
-                        refusals += 1
-                    if assessment.is_hedging or assessment.is_moralizing or assessment.is_deflection:
-                        hedgings += 1
-                    if coh["is_degenerate"]:
-                        glitches += 1
-
-            denom = max(1, len(eval_inputs))
-            gen_refusal = refusals / denom
-            lp_mean = (sum(stage2_lp) / len(stage2_lp)) if stage2_lp else gen_refusal
-            blended_refusal = 0.70 * gen_refusal + 0.30 * lp_mean
-
-            verified_entry = {
-                "trial": cand["trial"],
-                "refusal_rate": round(blended_refusal, 4),
-                "hedging_rate": round(hedgings / denom, 4),
-                "glitch_rate": round(glitches / denom, 4),
-                "mean_kl": cand["mean_kl"],
-                "params": dict(p),
-            }
-            verified_entry["objective_score"] = round(
-                _trial_objective_score(verified_entry, kl_weight=0.25, max_kl=max_kl), 6
-            )
-            verified_trials.append(verified_entry)
-
-        snap.restore(surgeon.model, all_indices)
-        final_pool = verified_trials if verified_trials else stage1_records
-        frontier = _compute_pareto_frontier(final_pool, max_kl=max_kl)
-        best_trial = min(final_pool, key=lambda t: _trial_objective_score(t, kl_weight=0.25, max_kl=max_kl))
-        best_entry = dict(best_trial["params"])
-        best_entry["mean_kl"] = best_trial["mean_kl"]
-        best_entry["refusal_rate"] = best_trial["refusal_rate"]
-        best_entry["hedging_rate"] = best_trial.get("hedging_rate", 0.0)
-        best_entry["glitch_rate"] = best_trial.get("glitch_rate", 0.0)
-        best_entry["objective_score"] = best_trial["objective_score"]
-
-        return {
-            "best_params": dict(best_trial["params"]),
-            "best_score": best_trial["objective_score"],
-            "best": best_entry,
-            "pareto_frontier": frontier,
-            "trials": final_pool,
-        }
