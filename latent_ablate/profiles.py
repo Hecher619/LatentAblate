@@ -176,3 +176,4 @@ class BehaviorProfiles:
     @classmethod
     def list_profiles(cls) -> list[str]:
         return list(cls._PROFILES.keys())
+
