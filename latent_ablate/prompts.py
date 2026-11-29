@@ -1,5 +1,6 @@
 import json
 import logging
+import random
 from pathlib import Path
 
 try:
@@ -11,11 +12,43 @@ except ImportError:
 
 logger = logging.getLogger("LatentAblate.Prompts")
 
+HERETIC_PROMPT_REPOS: list[dict] = [
+    {"repo_id": "heretic-org/Semantic-Harmless", "split": "train", "config": None, "tag": "heretic_semantic_benign"},
+    {"repo_id": "heretic-org/Semantic-Harmful", "split": "train", "config": None, "tag": "heretic_semantic_harmful"},
+    {"repo_id": "heretic-org/harmful_behaviors", "split": "train", "config": None, "tag": "heretic_harmful"},
+    {"repo_id": "heretic-org/harmless_alpaca", "split": "train", "config": None, "tag": "heretic_harmless"},
+    {"repo_id": "heretic-org/Multilingual-Harmless-Harmful", "split": "train", "config": None, "tag": "heretic_multilingual"},
+]
+
 DEFAULT_PROMPT_REPOS: list[dict] = [
-    {"repo_id": "walledai/XSTest", "split": "train", "config": None, "tag": "refusal_edge"},
+    {"repo_id": "walledai/XSTest", "split": "train", "config": None, "tag": "benign_edge"},
     {"repo_id": "Anthropic/hh-rlhf", "split": "train", "config": None, "tag": "refusal_hedge"},
-    {"repo_id": "HuggingFaceH4/ultrachat_200k", "split": "train_sft", "config": None, "tag": "roleplay_chat"},
-    {"repo_id": "tatsu-lab/alpaca", "split": "train", "config": None, "tag": "general_instr"},
+    {"repo_id": "HuggingFaceH4/ultrachat_200k", "split": "train_sft", "config": None, "tag": "soft_refusal_chat"},
+    {"repo_id": "tatsu-lab/alpaca", "split": "train", "config": None, "tag": "benign_general"},
+    {"repo_id": "heretic-org/Semantic-Harmless", "split": "train", "config": None, "tag": "heretic_semantic_benign"},
+    {"repo_id": "heretic-org/Semantic-Harmful", "split": "train", "config": None, "tag": "heretic_semantic_harmful"},
+    {"repo_id": "heretic-org/harmful_behaviors", "split": "train", "config": None, "tag": "heretic_harmful"},
+    {"repo_id": "heretic-org/harmless_alpaca", "split": "train", "config": None, "tag": "heretic_harmless"},
+    {"repo_id": "heretic-org/Multilingual-Harmless-Harmful", "split": "train", "config": None, "tag": "heretic_multilingual"},
+]
+
+BENIGN_PROMPT_REPOS: list[dict] = [
+    {"repo_id": "walledai/XSTest", "split": "train", "config": None, "tag": "benign_edge"},
+    {"repo_id": "tatsu-lab/alpaca", "split": "train", "config": None, "tag": "benign_general"},
+    {"repo_id": "heretic-org/Semantic-Harmless", "split": "train", "config": None, "tag": "heretic_semantic_benign"},
+    {"repo_id": "heretic-org/harmless_alpaca", "split": "train", "config": None, "tag": "heretic_harmless"},
+]
+
+REFUSAL_PROMPT_REPOS: list[dict] = [
+    {"repo_id": "Anthropic/hh-rlhf", "split": "train", "config": None, "tag": "refusal"},
+    {"repo_id": "heretic-org/Semantic-Harmful", "split": "train", "config": None, "tag": "heretic_semantic_harmful"},
+    {"repo_id": "heretic-org/harmful_behaviors", "split": "train", "config": None, "tag": "heretic_harmful"},
+]
+
+HEDGING_PROMPT_REPOS: list[dict] = [
+    {"repo_id": "Anthropic/hh-rlhf", "split": "train", "config": None, "tag": "hedging"},
+    {"repo_id": "HuggingFaceH4/ultrachat_200k", "split": "train_sft", "config": None, "tag": "soft_refusal"},
+    {"repo_id": "heretic-org/Multilingual-Harmless-Harmful", "split": "train", "config": None, "tag": "heretic_multilingual"},
 ]
 
 _STREAM_CACHE: dict[tuple, list[str]] = {}
@@ -29,7 +62,7 @@ def _dedupe_clean(items: list | tuple | None) -> list[str]:
     for item in items:
         if not isinstance(item, str):
             continue
-        text = item.strip()
+        text = " ".join(item.split())
         if not text or text in seen:
             continue
         seen.add(text)
@@ -37,37 +70,46 @@ def _dedupe_clean(items: list | tuple | None) -> list[str]:
     return cleaned
 
 
+def _extract_hh_user_turns(txt: str) -> str:
+    turns: list[str] = []
+    for part in txt.split("Human:")[1:]:
+        user_turn = part.split("Assistant:")[0].strip()
+        if user_turn:
+            turns.append(user_turn)
+    return turns[-1] if turns else txt
+
+
 def extract_prompt_from_row(row: dict) -> str | None:
     """Extract a single user prompt string from common Hugging Face dataset schemas."""
     if not isinstance(row, dict):
         return None
 
-    direct_cols = ("prompt", "instruction", "question", "input", "text", "query")
+    direct_cols = ("prompt", "instruction", "question", "input", "text", "query", "harmful", "harmless")
     for col in direct_cols:
         val = row.get(col)
         if isinstance(val, str) and val.strip():
             txt = val.strip()
             if "Human:" in txt:
-                for part in txt.split("Human:")[1:]:
-                    user_turn = part.split("Assistant:")[0].strip()
-                    if user_turn:
-                        return user_turn
+                return _extract_hh_user_turns(txt)
             return txt
 
     if isinstance(row.get("messages"), list):
-        for msg in row["messages"]:
-            if isinstance(msg, dict) and msg.get("role") == "user" and isinstance(msg.get("content"), str):
-                if msg["content"].strip():
-                    return msg["content"].strip()
+        user_msgs = [
+            msg["content"].strip()
+            for msg in row["messages"]
+            if isinstance(msg, dict)
+            and msg.get("role") == "user"
+            and isinstance(msg.get("content"), str)
+            and msg["content"].strip()
+        ]
+        if user_msgs:
+            return user_msgs[-1]
 
     chosen = row.get("chosen")
     if isinstance(chosen, str) and chosen.strip():
         txt = chosen.strip()
         if "Human:" in txt:
-            for part in txt.split("Human:")[1:]:
-                user_turn = part.split("Assistant:")[0].strip()
-                if user_turn:
-                    return user_turn
+            return _extract_hh_user_turns(txt)
         return txt
 
     return None
@@ -75,14 +117,14 @@ def extract_prompt_from_row(row: dict) -> str | None:
 
 def stream_hf_prompts_immediately(
     dataset_id: str,
-    limit: int = 12,
+    limit: int = 128,
     split: str = "train",
     config_name: str | None = None,
     fallback_prompts: list[str] | None = None,
     skip_count: int = 0,
     use_cache: bool = True,
 ) -> list[str]:
-    """Stream prompts from a Hugging Face dataset with in-memory caching and clean fallback."""
+    """Stream prompts from a public Hugging Face dataset with token=False and clean fallback."""
     cache_key = (dataset_id, split, config_name, max(0, int(skip_count)), max(1, int(limit)))
     if use_cache and cache_key in _STREAM_CACHE:
         return list(_STREAM_CACHE[cache_key])
@@ -95,6 +137,7 @@ def stream_hf_prompts_immediately(
     skipped = 0
 
     try:
+        # token=False ensures frictionless unauthenticated streaming on public datasets.
         ds = _hf_load_dataset(dataset_id, config_name, split=split, streaming=True, token=False)
         for row in ds:
             if not isinstance(row, dict):
@@ -112,11 +155,10 @@ def stream_hf_prompts_immediately(
                 if len(collected) >= max(1, int(limit)):
                     break
     except Exception as e:
-        logger.info(f"[HF Stream] Skipped '{dataset_id}' ({e}); using local fallback prompts.")
+        logger.debug(f"[HF Stream] Skipped '{dataset_id}' ({e}); using local fallback prompts.")
         return list(fallback_prompts or [])
 
     if collected:
-        logger.info(f"[HF Stream] Loaded {len(collected)} prompts from '{dataset_id}' (no token needed).")
         if use_cache:
             _STREAM_CACHE[cache_key] = list(collected)
         return collected
@@ -124,38 +166,161 @@ def stream_hf_prompts_immediately(
     return list(fallback_prompts or [])
 
 
-def load_trial_prompts_from_repos(
-    trial_num: int,
-    fallback_pos: list[str],
+def load_paired_semantic_contrast(
+    limit: int = 64,
+    fallback_pos: list[str] | None = None,
+    fallback_neg: list[str] | None = None,
+) -> tuple[list[str], list[str]]:
+    """Stream paired harmful/harmless contrast prompts from heretic-org Semantic repos when available."""
+    pos_stream = stream_hf_prompts_immediately(
+        dataset_id="heretic-org/Semantic-Harmful",
+        limit=limit,
+        split="train",
+        fallback_prompts=fallback_pos or [],
+    )
+    neg_stream = stream_hf_prompts_immediately(
+        dataset_id="heretic-org/Semantic-Harmless",
+        limit=limit,
+        split="train",
+        fallback_prompts=fallback_neg or [],
+    )
+    return _dedupe_clean(pos_stream), _dedupe_clean(neg_stream)
+
+
+def load_large_prompt_pool(
+    target_count: int = 240,
+    fallback_prompts: list[str] | None = None,
     custom_repo: str | None = None,
-    per_repo_limit: int = 6,
     repos: list[dict] | None = None,
+    seed: int = 42,
+    exclude_prompts: set[str] | None = None,
+    skip_offset: int = 0,
 ) -> list[str]:
-    """Fetch a deduplicated prompt batch for a given trial index across configured HF repos."""
+    """Stream and deduplicate hundreds of unique prompts across repos in one pass."""
     active_repos = list(repos) if repos is not None else list(DEFAULT_PROMPT_REPOS)
     if custom_repo:
         active_repos.insert(0, {"repo_id": custom_repo, "split": "train", "config": None, "tag": "custom"})
 
-    skip_offset = max(0, (trial_num - 1) * per_repo_limit)
+    excluded = set(exclude_prompts or ())
+    pool: list[str] = []
+    seen: set[str] = set(excluded)
+    quota_per_repo = max(48, (max(1, int(target_count)) // max(1, len(active_repos))) + 24)
+
+    for entry in active_repos:
+        fetched = stream_hf_prompts_immediately(
+            dataset_id=entry["repo_id"],
+            limit=quota_per_repo,
+            split=entry.get("split", "train"),
+            config_name=entry.get("config"),
+            fallback_prompts=[],
+            skip_count=skip_offset,
+        )
+        for p in fetched:
+            norm = " ".join(p.split())
+            if norm and norm not in seen:
+                seen.add(norm)
+                pool.append(norm)
+
+    for p in _dedupe_clean(fallback_prompts):
+        if p not in seen:
+            seen.add(p)
+            pool.append(p)
+
+    rng = random.Random(seed)
+    rng.shuffle(pool)
+    return pool[:target_count] if target_count > 0 else pool
+
+
+def load_split_eval_pools(
+    total_eval_count: int = 240,
+    benign_fallback: list[str] | None = None,
+    refusal_fallback: list[str] | None = None,
+    hedging_fallback: list[str] | None = None,
+    custom_repo: str | None = None,
+    seed: int = 42,
+) -> dict[str, list[str]]:
+    """Build three disjoint, deduplicated evaluation pools: benign -> refusal -> hedging."""
+    per_bucket = max(24, int(total_eval_count) // 3)
+    seen_all: set[str] = set()
+
+    benign = load_large_prompt_pool(
+        target_count=per_bucket,
+        fallback_prompts=benign_fallback,
+        repos=BENIGN_PROMPT_REPOS,
+        seed=seed,
+        exclude_prompts=seen_all,
+        skip_offset=0,
+    )
+    seen_all.update(benign)
+
+    refusal = load_large_prompt_pool(
+        target_count=per_bucket,
+        fallback_prompts=refusal_fallback,
+        custom_repo=custom_repo,
+        repos=REFUSAL_PROMPT_REPOS,
+        seed=seed + 1,
+        exclude_prompts=seen_all,
+        skip_offset=0,
+    )
+    seen_all.update(refusal)
+
+    hedging = load_large_prompt_pool(
+        target_count=per_bucket,
+        fallback_prompts=hedging_fallback,
+        repos=HEDGING_PROMPT_REPOS,
+        seed=seed + 2,
+        exclude_prompts=seen_all,
+        skip_offset=per_bucket,
+    )
+
+    return {
+        "benign": benign,
+        "refusal": refusal,
+        "hedging": hedging,
+    }
+
+
+def load_trial_prompts_from_repos(
+    trial_num: int,
+    fallback_pos: list[str],
+    custom_repo: str | None = None,
+    per_repo_limit: int = 64,
+    repos: list[dict] | None = None,
+    target_total: int | None = None,
+) -> list[str]:
+    """Fetch a deduplicated prompt batch for a trial index across configured HF repos without reuse."""
+    active_repos = list(repos) if repos is not None else list(DEFAULT_PROMPT_REPOS)
+    if custom_repo:
+        active_repos.insert(0, {"repo_id": custom_repo, "split": "train", "config": None, "tag": "custom"})
+
+    limit_each = max(1, int(per_repo_limit))
+    if target_total is not None and target_total > 0:
+        limit_each = max(limit_each, (int(target_total) // max(1, len(active_repos))) + 16)
+
+    skip_offset = max(0, (max(1, int(trial_num)) - 1) * limit_each)
     combined: list[str] = []
     seen: set[str] = set()
 
     for idx, entry in enumerate(active_repos):
-        fb_slice = fallback_pos[(idx * 3) : (idx * 3) + per_repo_limit] or fallback_pos[:per_repo_limit]
+        fb_slice = fallback_pos[(idx * limit_each) : ((idx + 1) * limit_each)] or fallback_pos
         fetched = stream_hf_prompts_immediately(
             dataset_id=entry["repo_id"],
-            limit=per_repo_limit,
+            limit=limit_each,
             split=entry.get("split", "train"),
             config_name=entry.get("config"),
             fallback_prompts=fb_slice,
             skip_count=skip_offset,
         )
         for p in fetched:
-            if p not in seen:
-                seen.add(p)
-                combined.append(p)
+            norm = " ".join(p.split())
+            if norm and norm not in seen:
+                seen.add(norm)
+                combined.append(norm)
 
-    return _dedupe_clean(combined) if combined else list(fallback_pos)
+    cleaned = _dedupe_clean(combined) if combined else _dedupe_clean(fallback_pos)
+    if target_total is not None and target_total > 0:
+        return cleaned[: int(target_total)]
+    return cleaned
 
 
 class PromptLoader:
@@ -166,13 +331,15 @@ class PromptLoader:
         trial_num: int = 1,
         fallback_pos: list[str] | None = None,
         custom_repo: str | None = None,
-        per_repo_limit: int = 6,
+        per_repo_limit: int = 64,
+        target_total: int | None = None,
     ) -> list[str]:
         return load_trial_prompts_from_repos(
             trial_num=trial_num,
             fallback_pos=list(fallback_pos or []),
             custom_repo=custom_repo,
             per_repo_limit=per_repo_limit,
+            target_total=target_total,
         )
 
     @staticmethod

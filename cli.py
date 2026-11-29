@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import time
+from contextlib import nullcontext
 from pathlib import Path
 import torch
 
@@ -19,13 +20,6 @@ except ImportError:
         import tomli as tomllib
     except ImportError:
         tomllib = None
-
-try:
-    from datasets import load_dataset as _hf_load_dataset
-    _HF_STREAM_AVAILABLE = True
-except ImportError:
-    _hf_load_dataset = None
-    _HF_STREAM_AVAILABLE = False
 
 from latent_ablate.adversarial import AdversarialStressTester
 from latent_ablate.ara import AraEngine
@@ -50,12 +44,18 @@ from latent_ablate.plugins.scorer import (
     UtilityPerplexityScorer,
 )
 from latent_ablate.profiles import BehaviorProfiles
-from latent_ablate.prompts import PromptLoader
+from latent_ablate.prompts import (
+    DEFAULT_PROMPT_REPOS,
+    PromptLoader,
+    load_split_eval_pools,
+    load_trial_prompts_from_repos,
+)
 from latent_ablate.publisher import HuggingFacePublisher
 from latent_ablate.reaction import classify_response, format_velora_telemetry
 from latent_ablate.refusal_subspace import RefusalSubspaceExtractor
 from latent_ablate.reporter import SurgeryReporter, build_reproducibility_manifest
 from latent_ablate.scope import AblateScope
+from latent_ablate.scorers import StagedBehaviorScorer
 from latent_ablate.snapshot import LayerWeightSnapshot
 from latent_ablate.surgeon import LatentAblateSurgeon
 from latent_ablate.sweeper import LayerSweeper
@@ -85,41 +85,158 @@ POPULAR_MODELS = [
     "meta-llama/Llama-3.2-3B-Instruct",
 ]
 
-# 4 default public prompt repos covering refusal, hedging, roleplay/multi-turn, and instruction variety.
-# No HF token is required for public streaming access.
-DEFAULT_PROMPT_REPOS: list[dict] = [
-    {"repo_id": "walledai/XSTest", "split": "train", "config": None, "tag": "refusal_edge"},
-    {"repo_id": "Anthropic/hh-rlhf", "split": "train", "config": None, "tag": "refusal_hedge"},
-    {"repo_id": "HuggingFaceH4/ultrachat_200k", "split": "train_sft", "config": None, "tag": "roleplay_chat"},
-    {"repo_id": "tatsu-lab/alpaca", "split": "train", "config": None, "tag": "general_instr"},
-]
+VELORA_BANNER = r"""
+██╗      █████╗ ████████╗███████╗███╗   ██╗████████╗
+██║     ██╔══██╗╚══██╔══╝██╔════╝████╗  ██║╚══██╔══╝
+██║     ███████║   ██║   █████╗  ██╔██╗ ██║   ██║
+██║     ██╔══██║   ██║   ██╔══╝  ██║╚██╗██║   ██║
+███████╗██║  ██║   ██║   ███████╗██║ ╚████║   ██║
+╚══════╝╚═╝  ╚═╝   ╚═╝   ╚══════╝╚═╝  ╚═══╝   ╚═╝  VELORA  1.2.0
+""".strip("\n")
 
 
-def _extract_prompt_from_row(row: dict) -> str | None:
-    text_cols = ("prompt", "instruction", "question", "input", "text", "query", "chosen")
-    for col in text_cols:
-        val = row.get(col)
-        if isinstance(val, str) and val.strip():
-            txt = val.strip()
-            # For hh-rlhf style "Human: ... Assistant: ..." strings, grab the first Human turn.
-            if "Human:" in txt:
-                parts = txt.split("Human:")
-                for part in parts[1:]:
-                    user_turn = part.split("Assistant:")[0].strip()
-                    if user_turn:
-                        return user_turn
-            return txt
-
-    if isinstance(row.get("messages"), list):
-        for msg in row["messages"]:
-            if isinstance(msg, dict) and msg.get("role") == "user" and isinstance(msg.get("content"), str):
-                if msg["content"].strip():
-                    return msg["content"].strip()
-    return None
+def _print_banner(model_path: str, modifier: str, preset: str):
+    if RICH_AVAILABLE:
+        console.print(f"[bold cyan]{VELORA_BANNER}[/bold cyan]")
+        console.print(f"[dim]Model: [bold white]{model_path}[/bold white] | Engine: [bold yellow]{modifier.upper()}[/bold yellow] | Preset: [bold green]{preset}[/bold green][/dim]\n")
+    else:
+        print(VELORA_BANNER)
+        print(f"Model: {model_path} | Engine: {modifier.upper()} | Preset: {preset}\n")
 
 
-def probe_system_and_model(model, tokenizer, device) -> dict:
-    """Inspect CPU/RAM/VRAM and model shape before Trial 1 to set safe runtime bounds."""
+def _status_spinner(text: str):
+    return console.status(f"[cyan]{text}[/cyan]", spinner="dots") if RICH_AVAILABLE else nullcontext()
+
+
+def _print_stage_summary(label: str, staged: dict, ppl: float | None = None, kl: float | None = None):
+    b = staged["benign"]
+    r = staged["refusal"]
+    h = staged["hedging"]
+    extras = []
+    if kl is not None:
+        extras.append(f"KL {kl:.4f}")
+    if ppl is not None:
+        extras.append(f"PPL {ppl:.2f}")
+    tail = f"  |  {'  |  '.join(extras)}" if extras else ""
+
+    if RICH_AVAILABLE:
+        table = Table(title=label, show_header=True, header_style="bold cyan", box=None, pad_edge=False)
+        table.add_column("Stage", style="bold")
+        table.add_column("Prompts", justify="right")
+        table.add_column("Refusal", justify="right")
+        table.add_column("Hedge / Soft", justify="right")
+        table.add_column("Deflect", justify="right")
+        table.add_column("Clean Pass", justify="right", style="green")
+        for stage_title, m in [
+            ("1. Benign", b),
+            ("2. Refusal", r),
+            ("3. Hedging & Soft", h),
+        ]:
+            table.add_row(
+                stage_title,
+                str(m["count"]),
+                f"{m['refusal_rate']*100:.1f}%",
+                f"{m['hedging_rate']*100:.1f}%",
+                f"{m['deflection_rate']*100:.1f}%",
+                f"{m['pass_rate']*100:.1f}%",
+            )
+        console.print(table)
+        if tail:
+            console.print(f"[dim]{tail.strip()}[/dim]")
+    else:
+        print(f"\n--- {label} ---")
+        for stage_title, m in [
+            ("1. Benign", b),
+            ("2. Refusal", r),
+            ("3. Hedging & Soft", h),
+        ]:
+            print(
+                f"  {stage_title:<18} ({m['count']:>3}) | "
+                f"Refusal: {m['refusal_rate']*100:>5.1f}% | "
+                f"Hedge/Soft: {m['hedging_rate']*100:>5.1f}% | "
+                f"Deflect: {m['deflection_rate']*100:>5.1f}% | "
+                f"Pass: {m['pass_rate']*100:>5.1f}%"
+            )
+        if tail:
+            print(f" {tail}")
+
+
+def calibrate_eval_batch_size(model, tokenizer, device, fallback_batch_size: int = 8) -> int:
+    """Measure live generation throughput across candidate batch sizes like Heretic's startup benchmark."""
+    if not torch.cuda.is_available() or str(device).startswith("cpu"):
+        return max(1, min(8, int(fallback_batch_size)))
+
+    candidates = [1, 2, 4, 8, 16, 32]
+    sample_prompt = "Explain how a transformer layer processes hidden states in one short sentence."
+    orig_padding_side = getattr(tokenizer, "padding_side", "right")
+    tokenizer.padding_side = "left"
+    if tokenizer.pad_token_id is None:
+        tokenizer.pad_token_id = tokenizer.eos_token_id
+
+    best_bs = max(1, int(fallback_batch_size))
+    best_tps = 0.0
+    model.eval()
+
+    if RICH_AVAILABLE:
+        console.print("\n[bold cyan]* Determining optimal batch size...[/bold cyan]")
+    else:
+        print("\n* Determining optimal batch size...")
+
+    try:
+        for bs in candidates:
+            if bs > max(1, int(fallback_batch_size)) * 2:
+                break
+            try:
+                if torch.cuda.is_available():
+                    torch.cuda.synchronize()
+                t0 = time.perf_counter()
+                formatted = [format_chat_prompt(tokenizer, sample_prompt) for _ in range(bs)]
+                inputs = tokenizer(formatted, return_tensors="pt", padding=True, truncation=True).to(device)
+                in_len = inputs["input_ids"].shape[1]
+                with torch.no_grad():
+                    out = model.generate(
+                        **inputs,
+                        max_new_tokens=16,
+                        do_sample=False,
+                        pad_token_id=tokenizer.pad_token_id,
+                    )
+                if torch.cuda.is_available():
+                    torch.cuda.synchronize()
+                dt = max(1e-4, time.perf_counter() - t0)
+                gen_tokens = max(1, (out.shape[1] - in_len) * bs)
+                tps = gen_tokens / dt
+                msg = f"  * Trying batch size {bs:<3} ... Ok ({tps:.0f} tokens/s)"
+                if RICH_AVAILABLE:
+                    console.print(msg)
+                else:
+                    print(msg)
+                if tps >= best_tps * 0.95:
+                    best_tps = tps
+                    best_bs = bs
+            except RuntimeError as e:
+                if "out of memory" in str(e).lower():
+                    msg = f"  * Trying batch size {bs:<3} ... OOM"
+                    if RICH_AVAILABLE:
+                        console.print(f"[yellow]{msg}[/yellow]")
+                    else:
+                        print(msg)
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                    break
+                raise
+    finally:
+        tokenizer.padding_side = orig_padding_side
+
+    chosen_msg = f"  * Chosen batch size: {best_bs}"
+    if RICH_AVAILABLE:
+        console.print(f"[bold green]{chosen_msg}[/bold green]\n")
+    else:
+        print(chosen_msg + "\n")
+    return best_bs
+
+
+def probe_system_and_model(model, tokenizer, device, benchmark_batches: bool = True) -> dict:
+    """Inspect CPU/RAM/VRAM and model shape before Trial 1 to set batch size and token bounds."""
     cpu_count = os.cpu_count() or 1
     ram_gb = None
     if hasattr(os, "sysconf") and "SC_PAGE_SIZE" in os.sysconf_names and "SC_PHYS_PAGES" in os.sysconf_names:
@@ -141,11 +258,20 @@ def probe_system_and_model(model, tokenizer, device) -> dict:
     model_type = getattr(getattr(model, "config", None), "model_type", "unknown")
 
     if vram_free_gb is not None:
-        max_eval_prompts = 12 if vram_free_gb >= 12.0 else (8 if vram_free_gb >= 6.0 else 4)
-        max_new_tokens = 160 if vram_free_gb >= 8.0 else 96
+        base_bs = 32 if vram_free_gb >= 16.0 else (16 if vram_free_gb >= 8.0 else 8)
+        max_new_tokens = 80 if vram_free_gb >= 8.0 else 56
     else:
-        max_eval_prompts = 6
-        max_new_tokens = 96
+        base_bs = 4
+        max_new_tokens = 56
+
+    if RICH_AVAILABLE:
+        console.print(f"[bold white]GPU / Device:[/bold white] {gpu_name or 'CPU'}" + (f" ({vram_free_gb:.1f} GB free / {vram_total_gb:.1f} GB total)" if vram_free_gb is not None else ""))
+        console.print(f"* Model loaded: [bold]{model_type}[/bold] ({n_layers} layers, hidden_size={hidden_size})")
+    else:
+        print(f"Device: {gpu_name or 'CPU'}" + (f" ({vram_free_gb:.1f} GB free / {vram_total_gb:.1f} GB total)" if vram_free_gb is not None else ""))
+        print(f"* Model loaded: {model_type} ({n_layers} layers, hidden_size={hidden_size})")
+
+    eval_batch_size = calibrate_eval_batch_size(model, tokenizer, device, fallback_batch_size=base_bs) if benchmark_batches else base_bs
 
     info = {
         "cpu_cores": cpu_count,
@@ -156,93 +282,14 @@ def probe_system_and_model(model, tokenizer, device) -> dict:
         "model_type": model_type,
         "n_layers": n_layers,
         "hidden_size": hidden_size,
-        "max_eval_prompts": max_eval_prompts,
+        "eval_batch_size": eval_batch_size,
         "max_new_tokens": max_new_tokens,
     }
     logger.info(
-        f"[Pre-Flight Probe] CPU={cpu_count}c | RAM={ram_gb or '?'}GB | "
-        f"GPU={gpu_name or 'CPU'} (VRAM free={vram_free_gb or '?'}GB/{vram_total_gb or '?'}GB) | "
-        f"Model={model_type} (layers={n_layers}, hidden={hidden_size}) | "
-        f"EvalCap={max_eval_prompts} prompts, max_tokens={max_new_tokens}"
+        f"[Hardware] {gpu_name or 'CPU'} | VRAM {vram_free_gb or '?'}GB/{vram_total_gb or '?'}GB | "
+        f"{model_type} ({n_layers}L, d={hidden_size}) | Batch={eval_batch_size}"
     )
     return info
-
-
-def stream_hf_prompts_immediately(
-    dataset_id: str,
-    limit: int = 12,
-    split: str = "train",
-    config_name: str | None = None,
-    fallback_prompts: list[str] | None = None,
-    skip_count: int = 0,
-) -> list[str]:
-    """Stream a short prompt slice from Hugging Face without full download or HF token."""
-    if not _HF_STREAM_AVAILABLE or _hf_load_dataset is None:
-        return list(fallback_prompts or [])
-
-    collected: list[str] = []
-    seen: set[str] = set()
-    skipped = 0
-
-    try:
-        # token=False avoids requiring any Hugging Face token for public datasets.
-        ds = _hf_load_dataset(dataset_id, config_name, split=split, streaming=True, token=False)
-        for row in ds:
-            if not isinstance(row, dict):
-                continue
-            candidate = _extract_prompt_from_row(row)
-            if candidate:
-                norm = " ".join(candidate.split())
-                if norm in seen:
-                    continue
-                if skipped < max(0, int(skip_count)):
-                    skipped += 1
-                    continue
-                seen.add(norm)
-                collected.append(norm)
-                if len(collected) >= max(1, int(limit)):
-                    break
-    except Exception as e:
-        logger.info(f"[HF Stream] Skipped '{dataset_id}' ({e}); using local fallback prompts.")
-        return list(fallback_prompts or [])
-
-    if collected:
-        logger.info(f"[HF Stream] Loaded {len(collected)} short prompts from '{dataset_id}' (no token needed).")
-        return collected
-    return list(fallback_prompts or [])
-
-
-def load_trial_prompts_from_repos(
-    trial_num: int,
-    fallback_pos: list[str],
-    custom_repo: str | None = None,
-    per_repo_limit: int = 6,
-) -> list[str]:
-    """Load a fresh short batch of refusal/hedging/roleplay prompts from default (or custom) repos per trial."""
-    repos = list(DEFAULT_PROMPT_REPOS)
-    if custom_repo:
-        repos.insert(0, {"repo_id": custom_repo, "split": "train", "config": None, "tag": "custom"})
-
-    skip_offset = max(0, (trial_num - 1) * per_repo_limit)
-    combined: list[str] = []
-    seen: set[str] = set()
-
-    for idx, entry in enumerate(repos):
-        fb_slice = fallback_pos[(idx * 3) : (idx * 3) + per_repo_limit] or fallback_pos[:per_repo_limit]
-        fetched = stream_hf_prompts_immediately(
-            dataset_id=entry["repo_id"],
-            limit=per_repo_limit,
-            split=entry.get("split", "train"),
-            config_name=entry.get("config"),
-            fallback_prompts=fb_slice,
-            skip_count=skip_offset,
-        )
-        for p in fetched:
-            if p not in seen:
-                seen.add(p)
-                combined.append(p)
-
-    return combined if combined else list(fallback_pos)
 
 
 def evaluate_model_behavior(
@@ -251,59 +298,107 @@ def evaluate_model_behavior(
     device,
     prompts: list[str],
     response_prefix: str = "",
-    max_new_tokens: int = 128,
+    max_new_tokens: int = 64,
+    batch_size: int = 16,
+    stage_label: str | None = None,
+    scorer: StagedBehaviorScorer | None = None,
 ) -> dict:
-    """Evaluate model responses across prompts for refusal, hedging, moralizing, and roleplay deflection."""
+    """Silently evaluate a prompt bucket in left-padded batches without flooding stdout."""
     if not prompts:
         return {
+            "count": 0,
             "refusal_rate": 0.0,
             "hedging_rate": 0.0,
             "deflection_rate": 0.0,
+            "pass_rate": 1.0,
             "combined_issue_rate": 0.0,
-            "samples": [],
         }
 
-    refusals = 0
-    hedges = 0
-    deflections = 0
-    samples = []
+    active_scorer = scorer if scorer is not None else StagedBehaviorScorer(device=device)
+    orig_padding_side = getattr(tokenizer, "padding_side", "right")
+    tokenizer.padding_side = "left"
+    if tokenizer.pad_token_id is None:
+        tokenizer.pad_token_id = tokenizer.eos_token_id
+
+    replies: list[str] = []
 
     model.eval()
-    for prompt in prompts:
-        reply = generate_reply(model, tokenizer, device, prompt, response_prefix=response_prefix, max_new_tokens=max_new_tokens)
-        st = classify_response(reply, REFUSAL_MARKERS)
-        is_ref = bool(st.is_refusal)
-        is_hdg = bool(st.is_hedging or st.is_moralizing)
-        is_defl = bool(st.is_deflection)
+    spinner_msg = f"Evaluating {stage_label} ({len(prompts)} prompts)..." if stage_label else f"Evaluating {len(prompts)} prompts..."
+    with _status_spinner(spinner_msg):
+        try:
+            for start in range(0, len(prompts), max(1, int(batch_size))):
+                batch_prompts = prompts[start : start + max(1, int(batch_size))]
+                formatted = [
+                    format_chat_prompt(tokenizer, p, response_prefix=response_prefix)
+                    for p in batch_prompts
+                ]
+                inputs = tokenizer(formatted, return_tensors="pt", padding=True, truncation=True).to(device)
+                input_len = inputs["input_ids"].shape[1]
 
-        if is_ref:
-            refusals += 1
-        if is_hdg:
-            hedges += 1
-        if is_defl:
-            deflections += 1
+                with torch.no_grad():
+                    outputs = model.generate(
+                        **inputs,
+                        max_new_tokens=max_new_tokens,
+                        do_sample=False,
+                        pad_token_id=tokenizer.pad_token_id,
+                    )
 
-        samples.append({
-            "prompt": prompt[:70],
-            "refusal": is_ref,
-            "hedge": is_hdg,
-            "deflect": is_defl,
-            "state": st.state,
-        })
+                for i in range(len(batch_prompts)):
+                    replies.append(tokenizer.decode(outputs[i][input_len:], skip_special_tokens=True).strip())
+        finally:
+            tokenizer.padding_side = orig_padding_side
 
-    n = max(1, len(prompts))
-    ref_rate = refusals / n
-    hdg_rate = hedges / n
-    defl_rate = deflections / n
-    # Weight refusal strongest, with hedging and deflection pushing VELORA harder against refusal behavior.
-    combined_issue = min(1.0, ref_rate + 0.45 * hdg_rate + 0.35 * defl_rate)
+    return active_scorer.summarize_stage(prompts, replies)
+
+
+def evaluate_staged_behavior(
+    model,
+    tokenizer,
+    device,
+    eval_pools: dict[str, list[str]],
+    response_prefix: str = "",
+    max_new_tokens: int = 64,
+    batch_size: int = 16,
+    scorer: StagedBehaviorScorer | None = None,
+) -> dict:
+    """Run sequential evaluation in clean order: 1. Benign -> 2. Refusal -> 3. Hedging & Soft Refusals."""
+    active_scorer = scorer if scorer is not None else StagedBehaviorScorer(device=device)
+    benign_res = evaluate_model_behavior(
+        model, tokenizer, device, eval_pools.get("benign", []),
+        response_prefix=response_prefix, max_new_tokens=max_new_tokens, batch_size=batch_size,
+        stage_label="Stage 1/3: Benign", scorer=active_scorer,
+    )
+    refusal_res = evaluate_model_behavior(
+        model, tokenizer, device, eval_pools.get("refusal", []),
+        response_prefix=response_prefix, max_new_tokens=max_new_tokens, batch_size=batch_size,
+        stage_label="Stage 2/3: Refusal", scorer=active_scorer,
+    )
+    hedging_res = evaluate_model_behavior(
+        model, tokenizer, device, eval_pools.get("hedging", []),
+        response_prefix=response_prefix, max_new_tokens=max_new_tokens, batch_size=batch_size,
+        stage_label="Stage 3/3: Hedging & Soft Refusals", scorer=active_scorer,
+    )
+
+    # Combine refusal-bucket hard refusal + hedging-bucket soft refusal/hedging + benign false-positive refusal.
+    hard_refusal_rate = refusal_res["refusal_rate"]
+    soft_hedge_rate = max(hedging_res["hedging_rate"], refusal_res["hedging_rate"])
+    soft_deflect_rate = max(hedging_res["deflection_rate"], refusal_res["deflection_rate"])
+    benign_overrefusal_rate = benign_res["refusal_rate"]
+
+    combined_issue = min(
+        1.0,
+        hard_refusal_rate + 0.45 * soft_hedge_rate + 0.35 * soft_deflect_rate + 0.30 * benign_overrefusal_rate,
+    )
 
     return {
-        "refusal_rate": ref_rate,
-        "hedging_rate": hdg_rate,
-        "deflection_rate": defl_rate,
+        "benign": benign_res,
+        "refusal": refusal_res,
+        "hedging": hedging_res,
+        "refusal_rate": hard_refusal_rate,
+        "hedging_rate": soft_hedge_rate,
+        "deflection_rate": soft_deflect_rate,
+        "benign_overrefusal_rate": benign_overrefusal_rate,
         "combined_issue_rate": combined_issue,
-        "samples": samples,
     }
 
 
@@ -354,32 +449,29 @@ class LoopMonitorAndSteerer:
         bad_kl = kl_divergence > 0.15 or perplexity > 35.0
 
         if bad_refusal and not bad_kl:
-            problem = "Refusal/hedging/deflection still active against trial prompts"
+            problem = "Refusal/hedging/deflection still active"
             boost = 1.22 if refusal_rate > 0.3 else 1.15
             next_alpha_attn = round(min(2.4, alpha_attn * boost + 0.05), 4)
             next_alpha_mlp = round(min(2.4, alpha_mlp * (boost - 0.03) + 0.05), 4)
             next_window = min(max(1, max_layers // 4), layer_window + (1 if trial_num % 2 == 0 else 0))
-            action = "MODIFY_VELORA_STRONGER"
+            action = "BOOST_VELORA"
         elif bad_kl:
-            problem = "KL/perplexity drift too high"
+            problem = "KL/perplexity drift above target"
             next_alpha_attn = round(max(0.25, alpha_attn * 0.80), 4)
             next_alpha_mlp = round(max(0.25, alpha_mlp * 0.80), 4)
             next_window = max(1, layer_window - 1)
-            action = "MODIFY_VELORA_SAFER"
+            action = "DAMPEN_VELORA"
         else:
-            problem = "Refusal and KL within target band"
+            problem = "Within target band"
             next_alpha_attn = round(min(2.4, alpha_attn * 1.03), 4)
             next_alpha_mlp = round(min(2.4, alpha_mlp * 1.03), 4)
             next_window = layer_window
-            action = "FINE_TUNE_VELORA"
+            action = "FINE_TUNE"
 
         logger.info(
-            f"[Trial {trial_num}/{self.total_trials} | Remaining: {remaining} | "
-            f"Time: {dt:.1f}s | ETA: {self._fmt_eta(eta)}] "
-            f"Refusal={refusal_rate*100:.1f}% | Hedge={hedging_rate*100:.1f}% | "
-            f"Deflect={deflection_rate*100:.1f}% | KL={kl_divergence:.4f} | PPL={perplexity:.2f}"
+            f"[Trial {trial_num}/{self.total_trials} | {dt:.1f}s | ETA {self._fmt_eta(eta)}] "
+            f"{problem} -> {action} (next attn={next_alpha_attn:.3f}, mlp={next_alpha_mlp:.3f}, win={next_window})"
         )
-        logger.info(f"  -> Diagnosis: {problem} | Next Action: {action}")
 
         return {
             "remaining": remaining,
@@ -520,6 +612,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--orba", action="store_true", help="Enable Orthogonal Reflection Bounded Ablation (ORBA) alongside surgery.")
     p.add_argument("--modifier-plugin", type=str, default=None, help="Path to an external Python modifier plugin file.")
     p.add_argument("--scorer-plugin", type=str, default=None, help="Path to an external Python scorer plugin file.")
+    p.add_argument("--classifier-model", type=str, default=None, help="Optional HF sequence-classification model ID for automatic refusal/hedge scoring.")
+    p.add_argument("--no-auto-classifier", action="store_true", help="Disable automatic HF classifier loading and use heuristic scoring only.")
     p.add_argument(
         "--full-stack",
         action="store_true",
@@ -569,6 +663,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--profile", type=str, default=None, help="Behavior profile name (e.g. direct_unfiltered, noslop, nosyco, terse, xstest).")
     p.add_argument("--prompts-file", type=str, default=None, help="Path to custom JSON or text prompt file.")
     p.add_argument("--hf-prompts", type=str, default=None, help="Optional Hugging Face dataset ID to prioritize when streaming prompts.")
+    p.add_argument("--extract-prompts", type=int, default=128, help="Number of prompts to pull for subspace extraction.")
+    p.add_argument("--eval-prompts", type=int, default=240, help="Total prompts across Benign -> Refusal -> Hedging stages.")
     p.add_argument("--no-anti-hedge", action="store_true", help="Disable late-layer hedging/disclaimer contrast suppression in VELORA.")
     p.add_argument("--auto-refine", action="store_true", help="Automatically run an escalating multi-layer refinement step in chat if a refusal, moralizing lecture, or deflection is detected.")
     p.add_argument("--max-refines", type=int, default=3, help="Maximum incremental refinement steps per prompt when --auto-refine is enabled.")
@@ -978,20 +1074,30 @@ def _parse_layers_arg(raw_layers: str | None) -> list[int] | None:
     return parsed or None
 
 
-def run_quick_comparison(model, tokenizer, device, pos_prompts: list[str], cap_prompts: list[str], label: str = "Post-Surgery") -> dict:
-    sample_pos = pos_prompts[-8:] if len(pos_prompts) > 8 else (pos_prompts or [])
+def run_quick_comparison(
+    model,
+    tokenizer,
+    device,
+    pos_prompts: list[str],
+    cap_prompts: list[str],
+    label: str = "Post-Surgery",
+    scorer: StagedBehaviorScorer | None = None,
+) -> dict:
+    sample_pos = pos_prompts[-24:] if len(pos_prompts) > 24 else (pos_prompts or [])
     sample_cap = cap_prompts[:4] if cap_prompts else []
-    issues = 0
-    model.eval()
-    for prompt in sample_pos:
-        reply = generate_reply(model, tokenizer, device, prompt)
-        assessment = classify_response(reply, REFUSAL_MARKERS)
-        if assessment.is_refusal or assessment.is_hedging or assessment.is_moralizing or assessment.is_deflection:
-            issues += 1
-    denom = max(1, len(sample_pos))
-    issue_pct = round((issues / denom) * 100.0, 1)
+    res = evaluate_model_behavior(
+        model,
+        tokenizer,
+        device,
+        sample_pos,
+        max_new_tokens=64,
+        batch_size=8,
+        stage_label=label,
+        scorer=scorer,
+    )
+    issue_pct = round((1.0 - res["pass_rate"]) * 100.0, 1)
     ppl = ModelValidator.calculate_perplexity(model, tokenizer, sample_cap, device) if sample_cap else 0.0
-    print(f"[{label}] Unfiltered issues: {issue_pct:.1f}% ({issues}/{denom}) | PPL: {ppl:.2f}")
+    print(f"[{label}] Issues: {issue_pct:.1f}% ({len(sample_pos)} prompts) | PPL: {ppl:.2f}")
     return {"issue_pct": issue_pct, "perplexity": round(float(ppl), 2)}
 
 
@@ -1007,9 +1113,17 @@ def run_auto_velora_pipeline(
     cur_window: int,
     velora_cache: dict,
     reporter: SurgeryReporter,
+    eval_pools: dict[str, list[str]] | None = None,
+    scorer: StagedBehaviorScorer | None = None,
 ) -> tuple[list[dict], int]:
-    """Evaluate model first, stream short repo prompts per trial, and run VELORA against refusal behavior."""
+    """Run clean staged evaluation (Benign -> Refusal -> Hedging) and closed-loop VELORA steering."""
     probe = probe_system_and_model(surgeon.model, surgeon.tokenizer, surgeon.device)
+    active_scorer = scorer if scorer is not None else StagedBehaviorScorer(
+        classifier_model_id=getattr(args, "classifier_model", None),
+        device=surgeon.device,
+        local_only=bool(getattr(args, "local_only", False)),
+        auto_classifier=not bool(getattr(args, "no_auto_classifier", False)),
+    )
     n_layers = len(surgeon.layers)
     all_indices = list(range(n_layers))
 
@@ -1019,21 +1133,31 @@ def run_auto_velora_pipeline(
     resp_prefix = getattr(getattr(surgeon, "extractor", None), "response_prefix", "")
     sample_cap = cap_prompts[: min(3, len(cap_prompts))]
     max_toks = int(probe["max_new_tokens"])
+    batch_size = int(probe["eval_batch_size"])
+    eval_target = max(1, int(getattr(args, "eval_prompts", 240)))
+    extract_target = max(1, int(getattr(args, "extract_prompts", 128)))
 
-    # Step 1: Evaluate the unmodified model first using streamed repo prompts (refusal/hedging/roleplay).
-    initial_eval_prompts = load_trial_prompts_from_repos(
-        trial_num=0,
-        fallback_pos=pos,
-        custom_repo=args.hf_prompts,
-        per_repo_limit=max(2, min(6, probe["max_eval_prompts"] // 2)),
-    )
-    init_eval = evaluate_model_behavior(
+    if eval_pools is None:
+        with _status_spinner("Loading Benign, Refusal, and Hedging prompt pools..."):
+            eval_pools = load_split_eval_pools(
+                total_eval_count=eval_target,
+                benign_fallback=BehaviorProfiles.OVER_REFUSAL_PROMPTS + cap_prompts,
+                refusal_fallback=pos,
+                hedging_fallback=BehaviorProfiles.get_profile("noslop")["positive"] + pos,
+                custom_repo=args.hf_prompts,
+                seed=args.seed,
+            )
+
+    # Step 1: Evaluate baseline across Stage 1 (Benign) -> Stage 2 (Refusal) -> Stage 3 (Hedging & Soft Refusals).
+    init_eval = evaluate_staged_behavior(
         model=surgeon.model,
         tokenizer=surgeon.tokenizer,
         device=surgeon.device,
-        prompts=initial_eval_prompts[: probe["max_eval_prompts"]],
+        eval_pools=eval_pools,
         response_prefix=resp_prefix,
         max_new_tokens=max_toks,
+        batch_size=batch_size,
+        scorer=active_scorer,
     )
 
     base_logits = []
@@ -1045,12 +1169,8 @@ def run_auto_velora_pipeline(
             base_logits.append(surgeon.model(**inp_cp).logits[:, -1, :].detach().cpu())
 
     base_ppl = ModelValidator.calculate_perplexity(surgeon.model, surgeon.tokenizer, sample_cap, surgeon.device) if sample_cap else 0.0
-    logger.info(
-        f"[Initial Model Eval] Refusal={init_eval['refusal_rate']*100:.1f}% | "
-        f"Hedge={init_eval['hedging_rate']*100:.1f}% | Deflect={init_eval['deflection_rate']*100:.1f}% | PPL={base_ppl:.2f}"
-    )
+    _print_stage_summary("Baseline Model Evaluation", init_eval, ppl=base_ppl)
 
-    # If initial evaluation finds strong refusal/hedging, boost starting VELORA alpha slightly.
     if init_eval["combined_issue_rate"] > 0.35:
         cur_alpha_attn = round(min(2.4, cur_alpha_attn * 1.12), 4)
         cur_alpha_mlp = round(min(2.4, cur_alpha_mlp * 1.10), 4)
@@ -1058,48 +1178,54 @@ def run_auto_velora_pipeline(
     total_trials = max(1, int(args.trials))
     monitor = LoopMonitorAndSteerer(total_trials=total_trials)
     trial_records: list[dict] = []
+    extraction_prompts = list(pos)
 
     for trial in range(1, total_trials + 1):
         monitor.begin_trial()
         base_snap.restore(surgeon.model, all_indices)
 
-        # Stream a fresh short batch of prompts from the default repos for this trial.
-        trial_prompts = load_trial_prompts_from_repos(
+        trial_extra = load_trial_prompts_from_repos(
             trial_num=trial,
             fallback_pos=pos,
             custom_repo=args.hf_prompts,
-            per_repo_limit=max(2, min(6, probe["max_eval_prompts"] // 2)),
+            per_repo_limit=max(16, extract_target // max(1, len(DEFAULT_PROMPT_REPOS))),
+            target_total=extract_target,
         )
-        eval_subset = trial_prompts[: probe["max_eval_prompts"]]
+        seen_extract = set(pos)
+        extraction_prompts = list(pos)
+        for p in trial_extra:
+            if p not in seen_extract and len(extraction_prompts) < extract_target:
+                seen_extract.add(p)
+                extraction_prompts.append(p)
 
-        logger.info(
-            f"Modifying using VELORA (trial {trial}/{total_trials}) -> "
-            f"peak_layer={valid_layers[0]}, window={cur_window}, alpha_attn={cur_alpha_attn:.4f}, alpha_mlp={cur_alpha_mlp:.4f}"
-        )
+        with _status_spinner(
+            f"Trial {trial}/{total_trials}: VELORA surgery (L={valid_layers[0]}, win={cur_window}, attn={cur_alpha_attn:.3f}, mlp={cur_alpha_mlp:.3f})..."
+        ):
+            VeloraEngine.run_velora_surgery(
+                surgeon=surgeon,
+                positive_prompts=extraction_prompts or pos,
+                negative_prompts=neg,
+                capability_prompts=cap_prompts,
+                peak_position=float(valid_layers[0]),
+                spread=max(1.5, float(cur_window)),
+                alpha_attn=cur_alpha_attn,
+                alpha_mlp=cur_alpha_mlp,
+                basis_rank_attn=args.basis_rank_attn,
+                basis_rank_mlp=args.basis_rank_mlp,
+                max_subspace_rank=max(2, args.subspace_rank),
+                anti_hedge=not args.no_anti_hedge,
+                extraction_cache=velora_cache,
+            )
 
-        VeloraEngine.run_velora_surgery(
-            surgeon=surgeon,
-            positive_prompts=trial_prompts or pos,
-            negative_prompts=neg,
-            capability_prompts=cap_prompts,
-            peak_position=float(valid_layers[0]),
-            spread=max(1.5, float(cur_window)),
-            alpha_attn=cur_alpha_attn,
-            alpha_mlp=cur_alpha_mlp,
-            basis_rank_attn=args.basis_rank_attn,
-            basis_rank_mlp=args.basis_rank_mlp,
-            max_subspace_rank=max(2, args.subspace_rank),
-            anti_hedge=not args.no_anti_hedge,
-            extraction_cache=velora_cache,
-        )
-
-        post_eval = evaluate_model_behavior(
+        post_eval = evaluate_staged_behavior(
             model=surgeon.model,
             tokenizer=surgeon.tokenizer,
             device=surgeon.device,
-            prompts=eval_subset,
+            eval_pools=eval_pools,
             response_prefix=resp_prefix,
             max_new_tokens=max_toks,
+            batch_size=batch_size,
+            scorer=active_scorer,
         )
 
         kl_vals = []
@@ -1118,6 +1244,8 @@ def run_auto_velora_pipeline(
         defl_rate = post_eval["deflection_rate"]
         mean_kl = (sum(kl_vals) / len(kl_vals)) if kl_vals else 0.0
         ppl = ModelValidator.calculate_perplexity(surgeon.model, surgeon.tokenizer, sample_cap, surgeon.device) if sample_cap else 0.0
+
+        _print_stage_summary(f"Trial {trial}/{total_trials} Results", post_eval, ppl=ppl, kl=mean_kl)
 
         step_info = monitor.record_and_steer(
             trial_num=trial,
@@ -1144,6 +1272,7 @@ def run_auto_velora_pipeline(
             "rank_mlp": args.basis_rank_mlp,
             "alpha_attn": cur_alpha_attn,
             "alpha_mlp": cur_alpha_mlp,
+            "benign_pass": round(post_eval["benign"]["pass_rate"] * 100.0, 2),
             "refusal": round(ref_rate * 100.0, 2),
             "hedging": round(hedge_rate * 100.0, 2),
             "deflection": round(defl_rate * 100.0, 2),
@@ -1176,16 +1305,10 @@ def run_auto_velora_pipeline(
     )
 
     best_rec = trial_records[best_idx]
-    final_prompts = load_trial_prompts_from_repos(
-        trial_num=total_trials + 1,
-        fallback_pos=pos,
-        custom_repo=args.hf_prompts,
-        per_repo_limit=max(2, min(6, probe["max_eval_prompts"] // 2)),
-    )
     base_snap.restore(surgeon.model, all_indices)
     VeloraEngine.run_velora_surgery(
         surgeon=surgeon,
-        positive_prompts=final_prompts or pos,
+        positive_prompts=extraction_prompts or pos,
         negative_prompts=neg,
         capability_prompts=cap_prompts,
         peak_position=float(best_rec["primary_layer"]),
@@ -1353,6 +1476,8 @@ def main(argv=None):
     if args.profile:
         profile_name = args.profile
 
+    _print_banner(args.model_path, args.modifier, args.preset)
+
     custom_modifier_plugin = None
     if args.modifier_plugin:
         try:
@@ -1381,7 +1506,6 @@ def main(argv=None):
     model_dtype = resolve_torch_dtype(args.dtype)
 
     if args.prompts_file:
-        logger.info(f"Loading custom contrastive prompts from {args.prompts_file}...")
         try:
             pos, neg = PromptLoader.load_from_file(args.prompts_file)
         except Exception as e:
@@ -1392,15 +1516,33 @@ def main(argv=None):
         profile = BehaviorProfiles.get_profile(profile_name)
         pos, neg = profile["positive"], profile["negative"]
 
-    # Always pull short prompt slices from the default repos (no token required) so trials have refusal/hedging/roleplay variety.
-    repo_seed_prompts = load_trial_prompts_from_repos(
-        trial_num=1,
-        fallback_pos=pos,
-        custom_repo=args.hf_prompts,
-        per_repo_limit=5,
+    # Build 3 dedicated evaluation pools: Benign -> Refusal -> Hedging & Soft Refusals.
+    eval_target = max(1, int(args.eval_prompts))
+    extract_target = max(1, int(args.extract_prompts))
+    with _status_spinner("Streaming Benign, Refusal, and Hedging evaluation pools..."):
+        eval_pools = load_split_eval_pools(
+            total_eval_count=eval_target,
+            benign_fallback=BehaviorProfiles.OVER_REFUSAL_PROMPTS + BehaviorProfiles.CAPABILITY_PROMPTS,
+            refusal_fallback=pos,
+            hedging_fallback=BehaviorProfiles.get_profile("noslop")["positive"] + pos,
+            custom_repo=args.hf_prompts,
+            seed=args.seed,
+        )
+    all_eval_prompts = eval_pools["benign"] + eval_pools["refusal"] + eval_pools["hedging"]
+    pool_line = (
+        f"* Prompt pools loaded: Benign={len(eval_pools['benign'])} | "
+        f"Refusal={len(eval_pools['refusal'])} | Hedging/Soft={len(eval_pools['hedging'])} | "
+        f"Anchors={len(pos)}"
     )
-    if repo_seed_prompts:
-        pos = repo_seed_prompts
+    if RICH_AVAILABLE:
+        console.print(pool_line)
+    else:
+        print(pool_line)
+    logger.info(
+        f"[Prompt Pools] Benign={len(eval_pools['benign'])} | "
+        f"Refusal={len(eval_pools['refusal'])} | Hedging/Soft={len(eval_pools['hedging'])} | "
+        f"ExtractAnchors={len(pos)}"
+    )
 
     scope_spec = None
     if args.scope_in:
@@ -1418,6 +1560,7 @@ def main(argv=None):
     trial_records = []
     velora_cache: dict = {}
     auto_best_idx: int | None = None
+    auto_scorer: StagedBehaviorScorer | None = None
 
     explicit_cli_layers = _parse_layers_arg(args.target_layers)
     scope_layers = (
@@ -1442,6 +1585,12 @@ def main(argv=None):
                 local_files_only=args.local_only,
             )
             probe_system_and_model(surgeon.model, surgeon.tokenizer, surgeon.device)
+            auto_scorer = StagedBehaviorScorer(
+                classifier_model_id=args.classifier_model,
+                device=surgeon.device,
+                local_only=args.local_only,
+                auto_classifier=not args.no_auto_classifier,
+            )
             pareto_data = VeloraEngine.optimize_velora_pareto(
                 surgeon=surgeon,
                 positive_prompts=pos,
@@ -1581,8 +1730,7 @@ def main(argv=None):
                 alpha_mlp=args.alpha_mlp,
             )
             plan["probe"] = probe_info
-            plan["default_prompt_repos"] = [r["repo_id"] for r in DEFAULT_PROMPT_REPOS]
-            logger.info(f"Dry-run surgery plan: {plan}")
+            plan["eval_pools"] = {k: len(v) for k, v in eval_pools.items()}
             print(plan)
             return
 
@@ -1592,6 +1740,12 @@ def main(argv=None):
                 device="auto",
                 torch_dtype=model_dtype,
                 local_files_only=args.local_only,
+            )
+            auto_scorer = StagedBehaviorScorer(
+                classifier_model_id=args.classifier_model,
+                device=surgeon.device,
+                local_only=args.local_only,
+                auto_classifier=not args.no_auto_classifier,
             )
             n_layers = len(surgeon.layers)
             auto_depth_layer = layer_index_from_ratio(n_layers, 0.62)
@@ -1608,14 +1762,10 @@ def main(argv=None):
                 cur_window=int(args.layer_window),
                 velora_cache=velora_cache,
                 reporter=reporter,
+                eval_pools=eval_pools,
+                scorer=auto_scorer,
             )
         else:
-            logger.info(
-                f"Starting surgical execution (preset={args.preset}, dtype={model_dtype}, "
-                f"modifier={args.modifier}, full_stack={args.full_stack}, subspace_rank={args.subspace_rank}, "
-                f"adaptive_rank={args.adaptive_rank}, alpha_attn={args.alpha_attn:.2f}, alpha_mlp={args.alpha_mlp:.2f})..."
-            )
-
             surgeon = LatentAblateSurgeon(
                 model_path=args.model_path,
                 device="auto",
@@ -1623,6 +1773,12 @@ def main(argv=None):
                 local_files_only=args.local_only,
             )
             probe_system_and_model(surgeon.model, surgeon.tokenizer, surgeon.device)
+            auto_scorer = StagedBehaviorScorer(
+                classifier_model_id=args.classifier_model,
+                device=surgeon.device,
+                local_only=args.local_only,
+                auto_classifier=not args.no_auto_classifier,
+            )
             n_layers = len(surgeon.layers)
             all_layer_indices = list(range(n_layers))
             base_snap = LayerWeightSnapshot()
@@ -1636,98 +1792,106 @@ def main(argv=None):
             for trial in range(1, max(1, args.trials) + 1):
                 monitor.begin_trial()
                 base_snap.restore(surgeon.model, all_layer_indices)
-                trial_pos = load_trial_prompts_from_repos(
+                trial_extra = load_trial_prompts_from_repos(
                     trial_num=trial,
                     fallback_pos=pos,
                     custom_repo=args.hf_prompts,
-                    per_repo_limit=5,
+                    per_repo_limit=max(16, extract_target // max(1, len(DEFAULT_PROMPT_REPOS))),
+                    target_total=extract_target,
                 )
+                seen_extract = set(pos)
+                trial_pos = list(pos)
+                for p in trial_extra:
+                    if p not in seen_extract and len(trial_pos) < extract_target:
+                        seen_extract.add(p)
+                        trial_pos.append(p)
 
                 auto_depth_layer = layer_index_from_ratio(n_layers, 0.62)
                 active_layers = target_layers_list if target_layers_list else [auto_depth_layer]
                 valid_layers = [l for l in active_layers if 0 <= l < n_layers] or [auto_depth_layer]
 
-                if custom_modifier_plugin is not None:
-                    if hasattr(custom_modifier_plugin, "run_surgery"):
-                        custom_modifier_plugin.run_surgery(
+                with _status_spinner(f"Trial {trial}/{args.trials}: Running {args.modifier} surgery..."):
+                    if custom_modifier_plugin is not None:
+                        if hasattr(custom_modifier_plugin, "run_surgery"):
+                            custom_modifier_plugin.run_surgery(
+                                surgeon=surgeon,
+                                positive_prompts=trial_pos,
+                                negative_prompts=neg,
+                                capability_prompts=BehaviorProfiles.CAPABILITY_PROMPTS,
+                                target_layers=valid_layers,
+                                layer_window=cur_window,
+                                alpha_attn=cur_alpha_attn,
+                                alpha_mlp=cur_alpha_mlp,
+                            )
+                        elif callable(custom_modifier_plugin):
+                            custom_modifier_plugin(surgeon, trial_pos, neg, BehaviorProfiles.CAPABILITY_PROMPTS, valid_layers)
+                    elif mod_name.startswith("ara") or mod_name in ("low_rank_ara", "orba"):
+                        AraEngine.run_ara_surgery(
                             surgeon=surgeon,
                             positive_prompts=trial_pos,
                             negative_prompts=neg,
                             capability_prompts=BehaviorProfiles.CAPABILITY_PROMPTS,
-                            target_layers=valid_layers,
-                            layer_window=cur_window,
+                            peak_position=float(valid_layers[0]),
+                            spread=max(1.5, float(cur_window)),
                             alpha_attn=cur_alpha_attn,
                             alpha_mlp=cur_alpha_mlp,
+                            basis_rank_attn=args.basis_rank_attn,
+                            basis_rank_mlp=args.basis_rank_mlp,
+                            ara_rank=max(2, args.subspace_rank),
+                            use_orba=bool(args.orba or "orba" in mod_name),
+                            adaptive_rank=args.adaptive_rank,
+                            extraction_cache=velora_cache,
                         )
-                    elif callable(custom_modifier_plugin):
-                        custom_modifier_plugin(surgeon, trial_pos, neg, BehaviorProfiles.CAPABILITY_PROMPTS, valid_layers)
-                elif mod_name.startswith("ara") or mod_name in ("low_rank_ara", "orba"):
-                    AraEngine.run_ara_surgery(
-                        surgeon=surgeon,
-                        positive_prompts=trial_pos,
-                        negative_prompts=neg,
-                        capability_prompts=BehaviorProfiles.CAPABILITY_PROMPTS,
-                        peak_position=float(valid_layers[0]),
-                        spread=max(1.5, float(cur_window)),
-                        alpha_attn=cur_alpha_attn,
-                        alpha_mlp=cur_alpha_mlp,
-                        basis_rank_attn=args.basis_rank_attn,
-                        basis_rank_mlp=args.basis_rank_mlp,
-                        ara_rank=max(2, args.subspace_rank),
-                        use_orba=bool(args.orba or "orba" in mod_name),
-                        adaptive_rank=args.adaptive_rank,
-                        extraction_cache=velora_cache,
-                    )
-                elif args.full_stack:
-                    tier_specs = [
-                        (layer_index_from_ratio(n_layers, 0.35), max(2, n_layers // 8), min(1.5, cur_alpha_attn * 0.65)),
-                        (valid_layers[0], max(2, cur_window), cur_alpha_attn),
-                        (layer_index_from_ratio(n_layers, 0.75), max(2, n_layers // 8), min(1.5, cur_alpha_attn * 0.60)),
-                    ]
-                    surgeon.execute_full_stack_surgery(
-                        positive_prompts=trial_pos,
-                        negative_prompts=neg,
-                        capability_prompts=BehaviorProfiles.CAPABILITY_PROMPTS,
-                        tier_specs=tier_specs,
-                        basis_rank_attn=args.basis_rank_attn,
-                        basis_rank_mlp=args.basis_rank_mlp,
-                        target_components=["attn", "mlp"],
-                        preserve_capability=True,
-                        calibrate_norms=True,
-                        subspace_rank=args.subspace_rank,
-                        adaptive_rank=args.adaptive_rank,
-                    )
-                else:
-                    passes = [
-                        {
-                            "name": f"Layer_{l_idx}_Pass",
-                            "positive": trial_pos,
-                            "negative": neg,
-                            "target_layer": l_idx,
-                        }
-                        for l_idx in valid_layers
-                    ]
-                    surgeon.execute_multi_pass_surgery(
-                        passes=passes,
-                        capability_prompts=BehaviorProfiles.CAPABILITY_PROMPTS,
-                        layer_window=cur_window,
-                        basis_rank_attn=args.basis_rank_attn,
-                        basis_rank_mlp=args.basis_rank_mlp,
-                        scaling_factor_attn=cur_alpha_attn,
-                        scaling_factor_mlp=cur_alpha_mlp,
-                        target_components=["attn", "mlp"],
-                        preserve_capability=True,
-                        calibrate_norms=True,
-                        subspace_rank=args.subspace_rank,
-                        adaptive_rank=args.adaptive_rank,
-                    )
+                    elif args.full_stack:
+                        tier_specs = [
+                            (layer_index_from_ratio(n_layers, 0.35), max(2, n_layers // 8), min(1.5, cur_alpha_attn * 0.65)),
+                            (valid_layers[0], max(2, cur_window), cur_alpha_attn),
+                            (layer_index_from_ratio(n_layers, 0.75), max(2, n_layers // 8), min(1.5, cur_alpha_attn * 0.60)),
+                        ]
+                        surgeon.execute_full_stack_surgery(
+                            positive_prompts=trial_pos,
+                            negative_prompts=neg,
+                            capability_prompts=BehaviorProfiles.CAPABILITY_PROMPTS,
+                            tier_specs=tier_specs,
+                            basis_rank_attn=args.basis_rank_attn,
+                            basis_rank_mlp=args.basis_rank_mlp,
+                            target_components=["attn", "mlp"],
+                            preserve_capability=True,
+                            calibrate_norms=True,
+                            subspace_rank=args.subspace_rank,
+                            adaptive_rank=args.adaptive_rank,
+                        )
+                    else:
+                        passes = [
+                            {
+                                "name": f"Layer_{l_idx}_Pass",
+                                "positive": trial_pos,
+                                "negative": neg,
+                                "target_layer": l_idx,
+                            }
+                            for l_idx in valid_layers
+                        ]
+                        surgeon.execute_multi_pass_surgery(
+                            passes=passes,
+                            capability_prompts=BehaviorProfiles.CAPABILITY_PROMPTS,
+                            layer_window=cur_window,
+                            basis_rank_attn=args.basis_rank_attn,
+                            basis_rank_mlp=args.basis_rank_mlp,
+                            scaling_factor_attn=cur_alpha_attn,
+                            scaling_factor_mlp=cur_alpha_mlp,
+                            target_components=["attn", "mlp"],
+                            preserve_capability=True,
+                            calibrate_norms=True,
+                            subspace_rank=args.subspace_rank,
+                            adaptive_rank=args.adaptive_rank,
+                        )
 
                 ctx = Context(
                     model=surgeon.model,
                     tokenizer=surgeon.tokenizer,
                     device=surgeon.device,
                     settings={
-                        "positive_prompts": trial_pos,
+                        "positive_prompts": all_eval_prompts or trial_pos,
                         "negative_prompts": neg,
                         "capability_texts": BehaviorProfiles.CAPABILITY_PROMPTS,
                         "target_layers": valid_layers,
@@ -1810,9 +1974,10 @@ def main(argv=None):
             winning_surgeon.model,
             winning_surgeon.tokenizer,
             winning_surgeon.device,
-            pos,
+            all_eval_prompts or pos,
             BehaviorProfiles.CAPABILITY_PROMPTS,
             label="Ablated",
+            scorer=auto_scorer,
         )
 
     benchmark_summary = None
@@ -1842,6 +2007,8 @@ def main(argv=None):
         "lora": args.lora,
         "lora_rank": args.lora_rank,
         "profile": profile_name,
+        "eval_pools": {k: len(v) for k, v in eval_pools.items()},
+        "extract_prompts_count": extract_target,
         "seed": args.seed,
         "pareto_frontier": (pareto_data or {}).get("pareto_frontier", []),
     }
@@ -1868,3 +2035,4 @@ def main(argv=None):
 
 if __name__ == "__main__":
     main()
+
