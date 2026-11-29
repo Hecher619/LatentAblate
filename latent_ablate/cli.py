@@ -956,6 +956,10 @@ def _build_repro_command(args, best_rec: dict) -> str:
         "--seed",
         str(args.seed),
     ]
+    if getattr(args, "local_only", False):
+        parts.append("--local-only")
+    if getattr(args, "load_in_4bit", False):
+        parts.append("--load-in-4bit")
     if peak is not None:
         parts.extend(["--target-layers", str(int(round(float(peak))))])
     if spread is not None:
@@ -1047,7 +1051,7 @@ def run_auto_velora_pipeline(
         for t in range(1, total_trials + 1)
     ]
 
-    def _trial_eval_callback(trial_num: int, total_trials: int, eval_prompts: list[str], cap_subset: list[str]) -> dict:
+    def _trial_eval_callback(trial_num: int, n_total: int, eval_prompts: list[str], cap_subset: list[str]) -> dict:
         post_eval = evaluate_model_behavior(
             model=surgeon.model,
             tokenizer=surgeon.tokenizer,
@@ -1055,7 +1059,7 @@ def run_auto_velora_pipeline(
             prompts=eval_prompts,
             response_prefix=resp_prefix,
             max_new_tokens=max_toks,
-            stage_label=f"Trial {trial_num}/{total_trials} Post-VELORA",
+            stage_label=f"Trial {trial_num}/{n_total} Post-VELORA",
             print_per_prompt=True,
         )
         ppl = ModelValidator.calculate_perplexity(surgeon.model, surgeon.tokenizer, cap_subset, surgeon.device) if cap_subset else 0.0

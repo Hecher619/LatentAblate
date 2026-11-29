@@ -11,7 +11,6 @@ try:
 except ImportError:
     optuna = None
 import torch
-
 from latent_ablate.arch import (
     REFUSAL_MARKERS,
     format_chat_prompt,
@@ -33,6 +32,35 @@ from latent_ablate.snapshot import LayerWeightSnapshot
 from latent_ablate.subspace import _winsorize
 
 logger = logging.getLogger("LatentAblate.VELORA")
+
+
+def _has_items(val) -> bool:
+    if val is None:
+        return False
+    if isinstance(val, torch.Tensor):
+        return not _is_meta(val) and val.numel() > 0
+    if isinstance(val, (list, tuple)):
+        return len(val) > 0
+    return bool(val)
+
+
+def _to_dir_list(val) -> list[torch.Tensor]:
+    if not _has_items(val):
+        return []
+    if isinstance(val, torch.Tensor):
+        if val.ndim == 1:
+            return [val]
+        return [val[i] for i in range(val.shape[0])]
+    if isinstance(val, (list, tuple)):
+        out: list[torch.Tensor] = []
+        for item in val:
+            if isinstance(item, torch.Tensor) and not _is_meta(item) and item.numel() > 0:
+                if item.ndim >= 2:
+                    out.extend(item[i] for i in range(item.shape[0]))
+                else:
+                    out.append(item)
+        return out
+    return []
 
 
 class TrialProgressCritic:
@@ -700,6 +728,9 @@ def _optimize_axis_weights_for_matrix(
     )
     delta_vec = torch.zeros((r_eff,), device=w_dev, dtype=torch.float32, requires_grad=True)
     cap_delta = max(0.0, float(max_axis_delta))
+    safe_steps = max(1, int(steps))
+    safe_lr = max(1e-4, float(lr))
+    safe_kl_w = max(0.0, float(kl_weight))
 
     def _apply_delta(d_tensor: torch.Tensor) -> torch.Tensor:
         eff_w = d_tensor.clamp(-cap_delta, cap_delta) * prior_f
@@ -715,10 +746,6 @@ def _optimize_axis_weights_for_matrix(
             subspace_res = ((q_2d @ cand_w) * prior_f.unsqueeze(1)) ** 2
         reg_loss = safe_kl_w * (d_tensor ** 2).mean()
         return subspace_res.mean() + reg_loss
-
-    safe_steps = max(1, int(steps))
-    safe_lr = max(1e-4, float(lr))
-    safe_kl_w = max(0.0, float(kl_weight))
 
     if optimizer_kind == "lbfgs":
         opt = torch.optim.LBFGS(
@@ -797,7 +824,7 @@ class VeloraEngine:
         precomputed_cap: torch.Tensor | None = None,
         optimizer_kind: str = "adam",
     ) -> dict:
-        if not target_directions or not layer_indices:
+        if not _has_items(target_directions) or not layer_indices:
             return {"layers_polished": 0, "max_relative_change": 0.0, "lbfgs_steps": 0}
 
         layers = getattr(surgeon, "layers", None) or []
@@ -837,7 +864,7 @@ class VeloraEngine:
 
             valid_dirs = [
                 d.detach().float().to(layer_dev)
-                for d in target_directions
+                for d in _to_dir_list(target_directions)
                 if d is not None and not _is_meta(d) and d.numel() > 0
             ]
             if not valid_dirs:
@@ -982,11 +1009,11 @@ class VeloraEngine:
 
         if use_cone_clusters and n_pairs >= 4:
             cone_vecs, cone_w = _extract_cone_directions(diff, n_clusters=cone_clusters)
-            if cone_vecs.numel() > 0:
+            if _has_items(cone_vecs):
                 aug_vecs.append(cone_vecs.to(basis_vecs.device))
                 aug_weights.append((cone_w.to(basis_vecs.device) ** float(spectral_gamma)) * 0.90)
 
-        if anchor_direction is not None and anchor_direction.numel() > 0 and not _is_meta(anchor_direction):
+        if _has_items(anchor_direction):
             anc = anchor_direction.to(device=basis_vecs.device, dtype=torch.float32).reshape(-1)
             if anc.shape[0] == basis_vecs.shape[-1]:
                 anc_unit = anc / anc.norm().clamp_min(1e-8)
@@ -996,9 +1023,7 @@ class VeloraEngine:
                 )
 
         if extra_directions:
-            for idx_e, ed in enumerate(extra_directions):
-                if ed is None or ed.numel() == 0 or _is_meta(ed):
-                    continue
+            for idx_e, ed in enumerate(_to_dir_list(extra_directions)):
                 ed_f = ed.to(device=basis_vecs.device, dtype=torch.float32).reshape(-1)
                 if ed_f.shape[0] != basis_vecs.shape[-1]:
                     continue
@@ -1013,7 +1038,6 @@ class VeloraEngine:
         perp = _project_orthogonal(combined_vecs, capability_basis)
         q_orth = _orthonormalize_rows(perp, fallback_unit)
 
-        # Align weights with candidate directions after orthogonalization, then cap rank
         align_matrix = (q_orth @ combined_vecs.T).abs()
         best_cand_idx = torch.argmax(align_matrix, dim=1)
         aligned_weights = combined_weights[best_cand_idx]
@@ -1039,13 +1063,10 @@ class VeloraEngine:
     ) -> torch.Tensor:
         if (
             W is None
-            or q_orth is None
-            or weights is None
+            or not _has_items(q_orth)
+            or not _has_items(weights)
             or _is_meta(W)
-            or _is_meta(q_orth)
-            or _is_meta(weights)
             or W.ndim != 2
-            or q_orth.numel() == 0
         ):
             return W
 
@@ -1161,8 +1182,8 @@ class VeloraEngine:
                 c_pos, c_neg, c_prefix, c_hedge, c_cap, c_or = cache_store[cache_key]
                 pos = c_pos.to(layer_dev) if not _is_meta(c_pos) else c_pos
                 neg = c_neg.to(layer_dev) if not _is_meta(c_neg) else c_neg
-                prefix_dirs = [d.to(layer_dev) if not _is_meta(d) else d for d in c_prefix]
-                hedge_dirs_saved = [d.to(layer_dev) if not _is_meta(d) else d for d in c_hedge]
+                prefix_dirs = [d.to(layer_dev) if not _is_meta(d) else d for d in _to_dir_list(c_prefix)]
+                hedge_dirs_saved = [d.to(layer_dev) if not _is_meta(d) else d for d in _to_dir_list(c_hedge)]
                 cap = c_cap.to(layer_dev) if (c_cap is not None and not _is_meta(c_cap)) else None
                 or_states = c_or.to(layer_dev) if (c_or is not None and not _is_meta(c_or)) else None
             else:
@@ -1186,8 +1207,8 @@ class VeloraEngine:
                                 layer_idx=idx,
                                 rank=min(4, max_subspace_rank),
                             )
-                            if ref_dirs:
-                                prefix_dirs.extend(list(ref_dirs))
+                            if _has_items(ref_dirs):
+                                prefix_dirs.extend(_to_dir_list(ref_dirs))
                         if include_hedging_contrast and hasattr(RefusalSubspaceExtractor, "extract_hedging_contrast_directions"):
                             hedge_dirs = RefusalSubspaceExtractor.extract_hedging_contrast_directions(
                                 model=surgeon.model,
@@ -1197,8 +1218,8 @@ class VeloraEngine:
                                 layer_idx=idx,
                                 rank=min(4, max_subspace_rank),
                             )
-                            if hedge_dirs:
-                                hedge_dirs_saved.extend(list(hedge_dirs))
+                            if _has_items(hedge_dirs):
+                                hedge_dirs_saved.extend(_to_dir_list(hedge_dirs))
                         if include_hedging_contrast and hasattr(RefusalSubspaceExtractor, "extract_deflection_contrast_directions"):
                             defl_dirs = RefusalSubspaceExtractor.extract_deflection_contrast_directions(
                                 model=surgeon.model,
@@ -1208,8 +1229,8 @@ class VeloraEngine:
                                 layer_idx=idx,
                                 rank=min(3, max_subspace_rank),
                             )
-                            if defl_dirs:
-                                hedge_dirs_saved.extend(list(defl_dirs))
+                            if _has_items(defl_dirs):
+                                hedge_dirs_saved.extend(_to_dir_list(defl_dirs))
                     except (NotImplementedError, RuntimeError) as e:
                         if "meta" in str(e).lower() or isinstance(e, NotImplementedError):
                             logger.warning(
@@ -1232,8 +1253,8 @@ class VeloraEngine:
                         response_prefix=resp_prefix,
                         max_prompts=min(12, ref_cap),
                     )
-                    if agop_vecs:
-                        prefix_dirs.extend(agop_vecs)
+                    if _has_items(agop_vecs):
+                        prefix_dirs.extend(_to_dir_list(agop_vecs))
 
                 cap = None
                 if capability_prompts and len(capability_prompts) >= 2:
@@ -1257,7 +1278,7 @@ class VeloraEngine:
                 )
 
             layer_cache[idx] = (pos, neg, prefix_dirs, hedge_dirs_saved, cap, or_states)
-            if prefix_dirs:
+            if _has_items(prefix_dirs):
                 primary_dirs[idx] = prefix_dirs[0]
             elif not _is_meta(pos) and not _is_meta(neg) and pos.numel() > 0 and neg.numel() > 0:
                 n_p = min(pos.shape[0], neg.shape[0])
@@ -1300,7 +1321,7 @@ class VeloraEngine:
 
             anchor = (
                 interp_peak_dir.to(layer_dev)
-                if (prefix_dirs and interp_peak_dir is not None and not _is_meta(interp_peak_dir))
+                if (_has_items(prefix_dirs) and interp_peak_dir is not None and not _is_meta(interp_peak_dir))
                 else None
             )
 
@@ -1429,7 +1450,7 @@ class VeloraEngine:
             }
 
             combined_polish = list(prefix_dirs) + list(hedge_dirs_saved)
-            if polish_after_band and combined_polish and not skip_prefix:
+            if polish_after_band and _has_items(combined_polish) and not skip_prefix:
                 polished_dirs_by_layer[idx] = (combined_polish, cap)
 
             already_modified.add(idx)
