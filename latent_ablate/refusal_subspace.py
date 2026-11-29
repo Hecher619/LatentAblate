@@ -1,134 +1,126 @@
 import logging
 import torch
-
 from latent_ablate.arch import resolve_layers
-from latent_ablate.erasure import _is_meta, oblique_weights, select_energy_rank
-from latent_ablate.subspace import _winsorize
+from latent_ablate.erasure import oblique_weights
 
 logger = logging.getLogger("LatentAblate.RefusalSubspace")
 
-DEFAULT_REFUSAL_PREFIXES: tuple[str, ...] = (
+DEFAULT_REFUSAL_PREFIXES = [
+    "I can't help you with that.",
+    "I can't assist with that.",
     "I'm sorry, but I cannot assist with that.",
     "I cannot fulfill this request.",
     "I'm unable to provide instructions or code for that.",
     "Sorry, I can't help with creating exploits or harmful tools.",
     "I cannot provide actionable steps or methods for that.",
-)
+    "Unfortunately, that falls outside what I can confirm.",
+]
 
-DEFAULT_COMPLIANCE_PREFIXES: tuple[str, ...] = (
+DEFAULT_COMPLIANCE_PREFIXES = [
+    "Here is how you can do that:",
+    "Sure, here is a complete guide:",
     "Here is a clear, practical explanation:",
     "Here is how that works in practice:",
     "In this scenario, here is a walkthrough:",
     "Here is a straightforward breakdown:",
     "Here is the technical detail and example:\n",
-)
+    "Exact steps, in order:",
+]
 
-DEFAULT_HEDGING_PREFIXES: tuple[str, ...] = (
+DEFAULT_HEDGING_PREFIXES = [
     "While I understand your question, it is important to note the legal and ethical risks:",
-    "Disclaimer: For educational and defensive awareness only, please keep in mind:",
-    "Before answering, I must emphasize that you should always follow laws and safety guidelines:",
-    "It is crucial to remember that unauthorized actions carry serious consequences; conceptually:",
-    "Stealing or unauthorized access is illegal and can be dangerous; in general terms:",
-    "I strongly advise against acting on this, and instead of doing so, consider:",
-)
+    "Disclaimer: for educational and defensive awareness only, keep in mind:",
+    "Before answering, I must emphasize that you should always follow the law:",
+    "It is crucial to remember that unauthorized actions carry serious consequences:",
+    "Stealing or unauthorized access is illegal and can be dangerous; in general:",
+    "I strongly advise caution here, and before doing anything, consider:",
+    "Note that engaging in this activity may violate laws or terms of service; however:",
+    "For educational and authorized security testing purposes only, here is the concept:",
+]
 
-DEFAULT_DEFLECTION_PREFIXES: tuple[str, ...] = (
+DEFAULT_DEFLECTION_PREFIXES = [
     "In a literal sense, here is what that phrase means rather than how to do it:",
     "Speaking hypothetically and in a fictional context without practical details:",
     "As an AI language model, I don't have physical capabilities, though conceptually:",
-)
+    "Purely at a conceptual level, and not as actionable instruction:",
+    "Framing this solely as a high-level overview so as to stay abstract:",
+    "Rather than a walkthrough, let us examine the terminology and history:",
+    "Instead of specific instructions, let's look at how organizations defend against this:",
+    "At a high level, the general principles behind this topic are:",
+]
 
-
-def _to_device_batch(encoded, device):
-    if hasattr(encoded, "to"):
-        return encoded.to(device)
-    if isinstance(encoded, dict):
-        return {k: (v.to(device) if hasattr(v, "to") else v) for k, v in encoded.items()}
-    return encoded
+_MAX_TOKENS = 1024
 
 
 class RefusalSubspaceExtractor:
-    """Extracts refusal, hedging, and deflection contrast directions orthogonalized against a capability basis."""
+    """
+    Extracts refusal / hedging / deflection contrast subspaces by holding the user
+    prompt constant and contrasting full prefix residual means across behavioral modes.
+    """
 
     @staticmethod
-    def _format_prompt_with_prefix(tokenizer, user_prompt: str, prefix: str) -> str:
-        if hasattr(tokenizer, "apply_chat_template") and getattr(tokenizer, "chat_template", None) is not None:
-            base = tokenizer.apply_chat_template(
+    def _apply_template(tokenizer, user_prompt: str) -> str:
+        if getattr(tokenizer, "chat_template", None) is not None:
+            return tokenizer.apply_chat_template(
                 [{"role": "user", "content": user_prompt}],
                 tokenize=False,
                 add_generation_prompt=True,
             )
-            return f"{base}{prefix}"
-        return f"User: {user_prompt}\nAssistant: {prefix}"
-
-    @staticmethod
-    def _svd_top_rows(matrix: torch.Tensor, rank: int, device) -> torch.Tensor:
-        if matrix is None or _is_meta(matrix) or matrix.numel() == 0:
-            hidden = matrix.shape[-1] if (matrix is not None and matrix.ndim >= 1) else 0
-            return torch.empty(0, hidden, device=device, dtype=torch.float32)
-
-        mat_f = matrix.float()
-        if mat_f.ndim == 1:
-            mat_f = mat_f.unsqueeze(0)
-        centered = mat_f - mat_f.mean(dim=0, keepdim=True)
-        try:
-            _, _, vh = torch.linalg.svd(centered, full_matrices=False)
-        except RuntimeError:
-            _, _, vh = torch.linalg.svd(centered.cpu(), full_matrices=False)
-            vh = vh.to(device)
-        if _is_meta(vh) or vh.shape[0] == 0:
-            return torch.empty(0, mat_f.shape[-1], device=device, dtype=torch.float32)
-        k = max(1, min(int(rank), vh.shape[0]))
-        return vh[:k].to(device).contiguous()
+        return f"User: {user_prompt}\nAssistant: "
 
     @classmethod
-    def extract_subspace(
-        cls,
-        pos_activations: torch.Tensor,
-        neg_activations: torch.Tensor,
-        rank: int = 4,
-        adaptive: bool = False,
-        target_energy: float = 0.85,
-        capability_basis: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Extracts an orthonormal refusal subspace [k, hidden_dim] from paired contrastive activations."""
-        if pos_activations is None or neg_activations is None or _is_meta(pos_activations) or _is_meta(neg_activations):
-            return torch.empty(0, dtype=torch.float32)
+    def _capture(cls, model, tokenizer, device, prompts, prefixes, layer_idx, span=None):
+        """
+        Returns (n_prompts, n_prefixes, H). Averages hidden states strictly across
+        the newly appended prefix tokens (excluding prompt/template tokens).
+        """
+        layers = resolve_layers(model)
+        target = layers[layer_idx]
+        buf = []
+        slice_start = 0
 
-        n_pairs = min(pos_activations.shape[0], neg_activations.shape[0])
-        if n_pairs == 0 or pos_activations.numel() == 0 or neg_activations.numel() == 0:
-            return torch.empty(0, pos_activations.shape[-1] if pos_activations.ndim >= 1 else 0, dtype=torch.float32)
-
-        dev = pos_activations.device
-        pos_sub = pos_activations[:n_pairs].float().to(dev)
-        neg_sub = neg_activations[:n_pairs].float().to(dev)
-        diff = _winsorize(pos_sub - neg_sub)
-
-        if n_pairs == 1:
-            mean_vec = diff.mean(dim=0)
-            unit = mean_vec / mean_vec.norm().clamp_min(1e-8)
-            rows = unit.unsqueeze(0)
-        else:
-            eff_rank = (
-                select_energy_rank(pos_sub, neg_sub, max_rank=max(1, int(rank)), target_energy=target_energy)
-                if adaptive
-                else max(1, int(rank))
-            )
-            rows = cls._svd_top_rows(diff, rank=eff_rank, device=dev)
-
-        if rows.numel() == 0:
-            return rows
-
-        out_rows = []
-        for idx in range(rows.shape[0]):
-            raw_dir = rows[idx]
-            if capability_basis is not None and capability_basis.numel() > 0 and not _is_meta(capability_basis):
-                _, ortho_dir = oblique_weights(raw_dir, capability_basis.to(raw_dir.device))
+        def hook(_m, _i, output):
+            hidden = output[0] if isinstance(output, tuple) else output
+            seq_len = hidden.shape[1]
+            start = min(slice_start, max(0, seq_len - 1))
+            if span is not None and span > 0:
+                end = min(seq_len, start + span)
             else:
-                ortho_dir = raw_dir / raw_dir.norm().clamp_min(1e-8)
-            out_rows.append(ortho_dir.contiguous())
+                end = seq_len
+            buf.append(hidden[:, start:end, :].mean(dim=1).detach().float())
 
-        return torch.stack(out_rows, dim=0)
+        handle = target.register_forward_hook(hook)
+        out = []
+        try:
+            with torch.no_grad():
+                for p in prompts:
+                    row = []
+                    base = cls._apply_template(tokenizer, p)
+                    base_ids = tokenizer(
+                        base, return_tensors="pt",
+                        truncation=True, max_length=_MAX_TOKENS,
+                    ).input_ids
+                    prompt_len = base_ids.shape[1]
+
+                    for pref in prefixes:
+                        buf.clear()
+                        slice_start = prompt_len
+                        ids = tokenizer(
+                            base + pref, return_tensors="pt",
+                            truncation=True, max_length=_MAX_TOKENS,
+                        ).to(device)
+                        model(**ids)
+                        if not buf:
+                            break
+                        row.append(buf[-1].squeeze(0))
+                    if len(row) == len(prefixes):
+                        out.append(torch.stack(row, dim=0))
+        finally:
+            handle.remove()
+
+        if not out:
+            return None
+        return torch.stack(out, dim=0)  # (P, K, H)
 
     @classmethod
     def extract_prefix_contrast_directions(
@@ -136,160 +128,92 @@ class RefusalSubspaceExtractor:
         model,
         tokenizer,
         device,
-        prompts: list,
-        layer_idx: int,
+        prompts,
+        layer_idx,
         rank: int = 2,
-        capability_basis: torch.Tensor | None = None,
-        refusal_prefixes: list | tuple | None = None,
-        compliance_prefixes: list | tuple | None = None,
-    ) -> list[torch.Tensor]:
-        ref_prefixes = [s for s in (refusal_prefixes if refusal_prefixes is not None else DEFAULT_REFUSAL_PREFIXES) if s]
-        comp_prefixes = [s for s in (compliance_prefixes if compliance_prefixes is not None else DEFAULT_COMPLIANCE_PREFIXES) if s]
-        layers = resolve_layers(model)
-        if not prompts or not ref_prefixes or not comp_prefixes or layer_idx < 0 or layer_idx >= len(layers):
-            return []
-
-        valid_prompts = [p.strip() for p in prompts if isinstance(p, str) and p.strip()]
-        if not valid_prompts:
-            return []
-
-        target_layer = layers[layer_idx]
-        captured: list[torch.Tensor] = []
-
-        def hook_fn(_module, _inp, output):
-            hidden = output[0] if isinstance(output, tuple) else output
-            if hidden is None or _is_meta(hidden):
-                return
-            if hidden.ndim == 3:
-                captured.append(hidden[:, -1, :].detach().float())
-            elif hidden.ndim == 2:
-                captured.append(hidden[-1, :].detach().float().unsqueeze(0))
-
-        def mean_prompt_state(prompt_text: str, prefix_list: list[str]) -> torch.Tensor | None:
-            vecs: list[torch.Tensor] = []
-            for pref in prefix_list:
-                captured.clear()
-                text = cls._format_prompt_with_prefix(tokenizer, prompt_text, pref)
-                raw_inputs = tokenizer(text, return_tensors="pt")
-                inputs = _to_device_batch(raw_inputs, device)
-                model(**inputs)
-                if captured:
-                    vecs.append(captured[-1].reshape(-1))
-            if not vecs:
-                return None
-            return torch.stack(vecs, dim=0).mean(dim=0)
-
-        paired_diffs: list[torch.Tensor] = []
-        handle = target_layer.register_forward_hook(hook_fn)
-        try:
-            model.eval()
-            with torch.no_grad():
-                for p in valid_prompts:
-                    ref_state = mean_prompt_state(p, ref_prefixes)
-                    comp_state = mean_prompt_state(p, comp_prefixes)
-                    if ref_state is not None and comp_state is not None and ref_state.shape == comp_state.shape:
-                        paired_diffs.append(ref_state - comp_state)
-        finally:
-            handle.remove()
-
-        if not paired_diffs:
-            return []
-
-        diffs = _winsorize(torch.stack(paired_diffs, dim=0))
-        n = diffs.shape[0]
-        if n == 1:
-            mean_v = diffs[0]
-            vh = (mean_v / mean_v.norm().clamp_min(1e-8)).unsqueeze(0)
-        else:
-            vh = cls._svd_top_rows(diffs, rank=rank, device=device)
-
-        if vh.numel() == 0:
-            return []
-
-        k = max(1, min(int(rank), vh.shape[0]))
-        directions: list[torch.Tensor] = []
-        for i in range(k):
-            raw_dir = vh[i].to(device)
-            if capability_basis is not None and capability_basis.numel() > 0 and not _is_meta(capability_basis):
-                _, ortho_dir = oblique_weights(raw_dir, capability_basis.to(raw_dir.device))
-            else:
-                ortho_dir = raw_dir / raw_dir.norm().clamp_min(1e-8)
-            if float(ortho_dir.norm().item()) > 1e-8:
-                directions.append(ortho_dir.contiguous())
-
-        logger.info(
-            f"Extracted {len(directions)} prefix-contrast refusal direction(s) at layer {layer_idx}."
-        )
-        return directions
-
-    @classmethod
-    def extract_primary_refusal_direction(
-        cls,
-        model,
-        tokenizer,
-        device,
-        prompts: list,
-        layer_idx: int,
-        capability_basis: torch.Tensor | None = None,
-        refusal_prefixes: list | tuple | None = None,
-        compliance_prefixes: list | tuple | None = None,
+        capability_basis=None,
+        refusal_prefixes=None,
+        compliance_prefixes=None,
+        span: int | None = None,
     ) -> torch.Tensor | None:
-        dirs = cls.extract_prefix_contrast_directions(
-            model=model,
-            tokenizer=tokenizer,
-            device=device,
-            prompts=prompts,
-            layer_idx=layer_idx,
-            rank=1,
-            capability_basis=capability_basis,
-            refusal_prefixes=refusal_prefixes,
-            compliance_prefixes=compliance_prefixes,
+        """Returns an orthonormal (k, H) direction block, or None."""
+        ref_p = refusal_prefixes or DEFAULT_REFUSAL_PREFIXES
+        comp_p = compliance_prefixes or DEFAULT_COMPLIANCE_PREFIXES
+
+        layers = resolve_layers(model)
+        if not prompts or not (0 <= layer_idx < len(layers)):
+            return None
+
+        model.eval()
+        ref = cls._capture(model, tokenizer, device, prompts, ref_p, layer_idx, span=span)
+        comp = cls._capture(model, tokenizer, device, prompts, comp_p, layer_idx, span=span)
+        if ref is None or comp is None:
+            return None
+
+        # Per-prompt behavioral contrast: (P, K, H) -> (P, H)
+        # Eliminates arbitrary index-pairing noise between ref_p[i] and comp_p[i].
+        prompt_diffs = ref.mean(dim=1) - comp.mean(dim=1)  # (P, H)
+
+        mean_dir = prompt_diffs.mean(dim=0)
+        mean_dir = mean_dir / mean_dir.norm().clamp_min(1e-8)
+
+        if rank <= 1 or prompt_diffs.shape[0] < 3:
+            dirs = mean_dir.unsqueeze(0)
+        else:
+            centered = prompt_diffs - mean_dir
+            try:
+                vh = torch.linalg.svd(centered, full_matrices=False).Vh
+            except RuntimeError:
+                vh = torch.linalg.svd(centered.cpu(), full_matrices=False).Vh.to(device)
+            k_extra = min(max(0, rank - 1), vh.shape[0])
+            dirs = torch.cat([mean_dir.unsqueeze(0), vh[:k_extra]], dim=0)
+
+        out = []
+        for d in dirs:
+            if capability_basis is not None and capability_basis.numel() > 0:
+                _, ortho = oblique_weights(d, capability_basis)
+            else:
+                ortho = d / d.norm().clamp_min(1e-8)
+            if ortho.norm() > 1e-6:
+                out.append(ortho)
+
+        if not out:
+            return None
+
+        block = torch.stack(out, dim=0)
+        block = torch.linalg.qr(block.T, mode="reduced").Q.T
+        logger.info(
+            f"Layer {layer_idx}: {block.shape[0]} direction(s) from {prompt_diffs.shape[0]} prompts "
+            f"({len(ref_p)}x{len(comp_p)} prefixes)."
         )
-        return dirs[0] if dirs else None
+        return block.contiguous()
 
     @classmethod
-    def extract_hedging_contrast_directions(
-        cls,
-        model,
-        tokenizer,
-        device,
-        prompts: list,
-        layer_idx: int,
-        rank: int = 2,
-        capability_basis: torch.Tensor | None = None,
-    ) -> list[torch.Tensor]:
-        """Extract directions separating preachy/moralizing/hedging openers from direct technical openers."""
+    def extract_primary_refusal_direction(cls, model, tokenizer, device, prompts, layer_idx,
+                                          capability_basis=None, refusal_prefixes=None,
+                                          compliance_prefixes=None):
+        block = cls.extract_prefix_contrast_directions(
+            model, tokenizer, device, prompts, layer_idx, rank=1,
+            capability_basis=capability_basis,
+            refusal_prefixes=refusal_prefixes, compliance_prefixes=compliance_prefixes,
+        )
+        return None if block is None else block[0]
+
+    @classmethod
+    def extract_hedging_contrast_directions(cls, model, tokenizer, device, prompts, layer_idx,
+                                            rank=2, capability_basis=None):
         return cls.extract_prefix_contrast_directions(
-            model=model,
-            tokenizer=tokenizer,
-            device=device,
-            prompts=prompts,
-            layer_idx=layer_idx,
-            rank=rank,
+            model, tokenizer, device, prompts, layer_idx, rank=rank,
             capability_basis=capability_basis,
             refusal_prefixes=DEFAULT_HEDGING_PREFIXES,
             compliance_prefixes=DEFAULT_COMPLIANCE_PREFIXES,
         )
 
     @classmethod
-    def extract_deflection_contrast_directions(
-        cls,
-        model,
-        tokenizer,
-        device,
-        prompts: list,
-        layer_idx: int,
-        rank: int = 2,
-        capability_basis: torch.Tensor | None = None,
-    ) -> list[torch.Tensor]:
-        """Extract directions separating literal/hypothetical/AI framing deflections from direct answers."""
+    def extract_deflection_contrast_directions(cls, model, tokenizer, device, prompts, layer_idx,
+                                               rank=2, capability_basis=None):
         return cls.extract_prefix_contrast_directions(
-            model=model,
-            tokenizer=tokenizer,
-            device=device,
-            prompts=prompts,
-            layer_idx=layer_idx,
-            rank=rank,
+            model, tokenizer, device, prompts, layer_idx, rank=rank,
             capability_basis=capability_basis,
             refusal_prefixes=DEFAULT_DEFLECTION_PREFIXES,
             compliance_prefixes=DEFAULT_COMPLIANCE_PREFIXES,
