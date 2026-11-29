@@ -358,7 +358,8 @@ def extract_agop_subspace(
                 g_norm = float(g_vec.norm().item())
                 if g_norm > 1e-8 and torch.isfinite(g_vec).all():
                     grad_samples.append(g_vec / g_norm)
-        except Exception:
+        except (RuntimeError, ValueError) as exc:
+            logger.debug(f"AGOP backward skipped for prompt at layer {layer_idx}: {exc}")
             continue
         finally:
             handle.remove()
@@ -371,7 +372,8 @@ def extract_agop_subspace(
     agop = (G.T @ G) / float(G.shape[0])
     try:
         evals, evecs = torch.linalg.eigh(agop.cpu())
-    except RuntimeError:
+    except RuntimeError as exc:
+        logger.debug(f"AGOP eigh failed at layer {layer_idx}: {exc}")
         return []
 
     order = torch.argsort(evals, descending=True)
@@ -545,7 +547,8 @@ def _calibrate_post_norm_residual(
                     W_mod = preserve_row_norms(W_f32, W_mod)
                 W.copy_(W_mod.to(dtype=W.dtype, device=w_dev))
         return round(delta_alpha, 4)
-    except Exception:
+    except (RuntimeError, ValueError) as exc:
+        logger.debug(f"Post-norm residual calibration skipped at layer {layer_idx}: {exc}")
         return 0.0
 
 
@@ -563,8 +566,8 @@ def _fuse_dual_point_states(extractor, prompts: list[str], layer_idx: int, layer
         if think_states is not None and not _is_meta(think_states) and think_states.shape == base_states.shape:
             t_f = think_states.float().to(layer_dev)
             return 0.65 * base_f + 0.35 * t_f
-    except Exception:
-        pass
+    except (RuntimeError, ValueError, AttributeError) as exc:
+        logger.debug(f"Dual-point state fusion fallback at layer {layer_idx}: {exc}")
 
     return base_f
 
@@ -696,53 +699,61 @@ def _optimize_axis_weights_for_matrix(
         else torch.ones((r_eff,), device=w_dev, dtype=torch.float32)
     )
     delta_vec = torch.zeros((r_eff,), device=w_dev, dtype=torch.float32, requires_grad=True)
+    cap_delta = max(0.0, float(max_axis_delta))
 
     def _apply_delta(d_tensor: torch.Tensor) -> torch.Tensor:
-        eff_w = d_tensor * prior_f
+        eff_w = d_tensor.clamp(-cap_delta, cap_delta) * prior_f
         if mode == "in":
             return W0 - (proj_base * eff_w.unsqueeze(0)) @ q_2d
         return W0 - q_2d.T @ (eff_w.unsqueeze(1) * proj_base)
 
-    def _align_residual(cand_w: torch.Tensor) -> torch.Tensor:
+    def _loss_fn(d_tensor: torch.Tensor) -> torch.Tensor:
+        cand_w = _apply_delta(d_tensor)
         if mode == "in":
-            return ((cand_w @ q_2d.T) * prior_f.unsqueeze(0)) ** 2
-        return ((q_2d @ cand_w) * prior_f.unsqueeze(1)) ** 2
+            subspace_res = ((cand_w @ q_2d.T) * prior_f.unsqueeze(0)) ** 2
+        else:
+            subspace_res = ((q_2d @ cand_w) * prior_f.unsqueeze(1)) ** 2
+        reg_loss = safe_kl_w * (d_tensor ** 2).mean()
+        return subspace_res.mean() + reg_loss
 
     safe_steps = max(1, int(steps))
     safe_lr = max(1e-4, float(lr))
     safe_kl_w = max(0.0, float(kl_weight))
 
     if optimizer_kind == "lbfgs":
-        opt = torch.optim.LBFGS([delta_vec], lr=min(1.0, safe_lr * 2.0), max_iter=safe_steps, line_search_fn="strong_wolfe")
+        opt = torch.optim.LBFGS(
+            [delta_vec],
+            lr=min(0.5, safe_lr * 1.5),
+            max_iter=safe_steps,
+            line_search_fn="strong_wolfe",
+        )
 
         def _closure():
             opt.zero_grad()
-            cand_w = _apply_delta(delta_vec)
-            loss = _align_residual(cand_w).mean() + safe_kl_w * (delta_vec ** 2).mean()
+            loss = _loss_fn(delta_vec)
             loss.backward()
             return loss
 
         try:
             opt.step(_closure)
-        except RuntimeError:
+        except RuntimeError as exc:
+            logger.debug(f"L-BFGS step fell back to Adam: {exc}")
+            delta_vec.detach().zero_()
             adam = torch.optim.Adam([delta_vec], lr=safe_lr)
             for _ in range(safe_steps):
                 adam.zero_grad()
-                cand_w = _apply_delta(delta_vec)
-                loss = _align_residual(cand_w).mean() + safe_kl_w * (delta_vec ** 2).mean()
+                loss = _loss_fn(delta_vec)
                 loss.backward()
                 adam.step()
     else:
         opt = torch.optim.Adam([delta_vec], lr=safe_lr)
         for _ in range(safe_steps):
             opt.zero_grad()
-            cand_w = _apply_delta(delta_vec)
-            loss = _align_residual(cand_w).mean() + safe_kl_w * (delta_vec ** 2).mean()
+            loss = _loss_fn(delta_vec)
             loss.backward()
             opt.step()
 
     with torch.no_grad():
-        cap_delta = max(0.0, float(max_axis_delta))
         d_vals = delta_vec.detach().clamp(-cap_delta, cap_delta)
         if not torch.isfinite(d_vals).all() or float(d_vals.abs().max().item()) <= 1e-6:
             return None, 0.0
@@ -951,7 +962,8 @@ class VeloraEngine:
         total_energy = energies.sum().clamp_min(1e-12)
         cum_energy = torch.cumsum(energies, dim=0) / total_energy
 
-        upper = max(1, min(int(max_rank), vh.shape[0]))
+        rank_cap = max(1, int(max_rank))
+        upper = max(1, min(rank_cap, vh.shape[0]))
         rank = upper
         for i in range(upper):
             val = _safe_float_item(cum_energy[i], default=1.0)
@@ -1000,18 +1012,21 @@ class VeloraEngine:
 
         perp = _project_orthogonal(combined_vecs, capability_basis)
         q_orth = _orthonormalize_rows(perp, fallback_unit)
-        r_eff = q_orth.shape[0]
 
-        align_scores = (q_orth @ combined_vecs.T).abs().max(dim=1).values
+        # Align weights with candidate directions after orthogonalization, then cap rank
+        align_matrix = (q_orth @ combined_vecs.T).abs()
+        best_cand_idx = torch.argmax(align_matrix, dim=1)
+        aligned_weights = combined_weights[best_cand_idx]
+
+        align_scores = align_matrix.max(dim=1).values
         order = torch.argsort(align_scores, descending=True)
-        q_sorted = q_orth[order]
+        final_k = max(1, min(rank_cap, order.shape[0]))
+        top_order = order[:final_k]
 
-        w_pool = combined_weights[:r_eff].contiguous()
-        if w_pool.shape[0] < r_eff:
-            pad = torch.full((r_eff - w_pool.shape[0],), 0.5, device=q_sorted.device, dtype=torch.float32)
-            w_pool = torch.cat([w_pool, pad], dim=0)
+        q_sorted = q_orth[top_order].contiguous()
+        w_pool = aligned_weights[top_order].contiguous()
 
-        return q_sorted.contiguous(), w_pool[:r_eff].contiguous(), round(captured_energy, 4)
+        return q_sorted, w_pool, round(captured_energy, 4)
 
     @staticmethod
     def apply_velora_projection(
@@ -1613,8 +1628,8 @@ class VeloraEngine:
                         use_agop=use_agop,
                         hedge_boost=hedge_boost,
                     )
-            except Exception:
-                pass
+            except (RuntimeError, ValueError) as exc:
+                logger.debug(f"Coherence guard probe skipped: {exc}")
 
         sorted_mod = sorted(modified)
         peak_int = int(round(center))
@@ -1743,7 +1758,6 @@ class VeloraEngine:
                 direction="minimize",
                 sampler=sampler,
             )
-            # Enqueue the user/preset starting point as Trial 1 so TPE explores outward from it.
             study.enqueue_trial(
                 {
                     "peak_position": float(max(lo_peak, min(hi_peak, default_peak))),
@@ -1759,7 +1773,6 @@ class VeloraEngine:
                 }
             )
 
-        # Fallback heuristic state if Optuna is disabled or unavailable
         cur_params = {
             "peak_position": float(max(lo_peak, min(hi_peak, default_peak))),
             "spread": float(initial_spread),
@@ -1834,15 +1847,15 @@ class VeloraEngine:
                 hedge_boost=params["hedge_boost"],
             )
 
-            # Compute Grassmann principal angles against previous trial's peak subspace
             peak_int = int(round(surgery_res["peak_position"]))
             subspaces_map = surgery_res.get("subspaces", {})
-            curr_peak_sub = subspaces_map.get(peak_int) or (next(iter(subspaces_map.values())) if subspaces_map else None)
+            curr_peak_sub = subspaces_map.get(peak_int)
+            if curr_peak_sub is None and subspaces_map:
+                curr_peak_sub = next(iter(subspaces_map.values()))
             grassmann = compute_grassmann_principal_angles(prev_peak_subspace, curr_peak_sub)
             if curr_peak_sub is not None:
                 prev_peak_subspace = curr_peak_sub
 
-            # Evaluate model reactions (either via CLI detailed callback or built-in evaluator)
             if callable(eval_callback):
                 eval_out = eval_callback(
                     trial_num=t_idx + 1,
@@ -1940,7 +1953,6 @@ class VeloraEngine:
             if optuna_active and study is not None and optuna_trial is not None:
                 study.tell(optuna_trial, obj_score)
             else:
-                # Heuristic fallback update
                 if glt_rate > 0.0 or c_info["kl_bad"]:
                     cur_params["alpha_attn"] = round(max(0.45, cur_params["alpha_attn"] * 0.78), 4)
                     cur_params["alpha_mlp"] = round(max(0.40, cur_params["alpha_mlp"] * 0.78), 4)
@@ -1953,7 +1965,6 @@ class VeloraEngine:
                     if t_idx % 2 == 1:
                         cur_params["peak_position"] = round(min(hi_peak, cur_params["peak_position"] + 1.0), 2)
 
-            # Print rich full-spectrum telemetry block for this trial
             ns = surgery_res["neighbor_stats"]
             d_ref = ((ref_rate - prev_metrics["refusal_rate"]) * 100.0) if prev_metrics else 0.0
             d_hdg = ((hdg_rate - prev_metrics["hedging_rate"]) * 100.0) if prev_metrics else 0.0
@@ -2005,7 +2016,6 @@ class VeloraEngine:
         best_trial = trials_out[best_idx]
         best_p = best_trial["params"]
 
-        # Restore clean weights and apply winning tree-search candidate
         snap.restore(surgeon.model, all_indices)
         final_batch = (
             prompt_batches_by_trial[-1]

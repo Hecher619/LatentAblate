@@ -25,8 +25,6 @@ def compute_sequence_perplexity(
     dev = infer_device(model) if device is None or str(device) == "auto" else torch.device(device)
     pad_id = getattr(tokenizer, "pad_token_id", None)
     eos_id = getattr(tokenizer, "eos_token_id", None)
-    if pad_id is None:
-        pad_id = eos_id if eos_id is not None else 0
 
     losses: list[float] = []
     model.eval()
@@ -48,12 +46,16 @@ def compute_sequence_perplexity(
             else:
                 inputs = {k: (v.to(dev) if hasattr(v, "to") else v) for k, v in enc.items()}
 
-            input_ids = inputs.get("input_ids")
+            input_ids = inputs.get("input_ids") if isinstance(inputs, dict) else getattr(inputs, "input_ids", None)
             if input_ids is None or input_ids.numel() < 2:
                 continue
 
             labels = input_ids.clone()
-            labels[labels == pad_id] = -100
+            attn_mask = inputs.get("attention_mask") if isinstance(inputs, dict) else getattr(inputs, "attention_mask", None)
+            if attn_mask is not None and attn_mask.shape == labels.shape:
+                labels[attn_mask == 0] = -100
+            elif pad_id is not None and pad_id != eos_id:
+                labels[labels == pad_id] = -100
 
             try:
                 outputs = model(**inputs, labels=labels)
@@ -99,3 +101,4 @@ class ModelValidator:
             device=device,
             max_length=max_length,
         )
+

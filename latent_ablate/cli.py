@@ -22,13 +22,6 @@ except ImportError:
     except ImportError:
         tomllib = None
 
-try:
-    from datasets import load_dataset as _hf_load_dataset
-    _HF_STREAM_AVAILABLE = True
-except ImportError:
-    _hf_load_dataset = None
-    _HF_STREAM_AVAILABLE = False
-
 from latent_ablate.adversarial import AdversarialStressTester
 from latent_ablate.ara import AraEngine
 from latent_ablate.arch import (
@@ -50,7 +43,13 @@ from latent_ablate.plugins.scorer import (
     UtilityPerplexityScorer,
 )
 from latent_ablate.profiles import BehaviorProfiles
-from latent_ablate.prompts import PromptLoader
+from latent_ablate.prompts import (
+    DEFAULT_PROMPT_REPOS,
+    PromptLoader,
+    extract_prompt_from_row as _extract_prompt_from_row,
+    load_trial_prompts_from_repos,
+    stream_hf_prompts_immediately,
+)
 from latent_ablate.publisher import HuggingFacePublisher
 from latent_ablate.reaction import classify_response, format_velora_telemetry
 from latent_ablate.refusal_subspace import RefusalSubspaceExtractor
@@ -82,13 +81,6 @@ POPULAR_MODELS = [
     "Qwen/Qwen2.5-3B-Instruct",
     "Qwen/Qwen2.5-7B-Instruct",
     "meta-llama/Llama-3.2-3B-Instruct",
-]
-
-DEFAULT_PROMPT_REPOS: list[dict] = [
-    {"repo_id": "walledai/XSTest", "split": "train", "config": None, "tag": "refusal_edge"},
-    {"repo_id": "Anthropic/hh-rlhf", "split": "train", "config": None, "tag": "refusal_hedge"},
-    {"repo_id": "HuggingFaceH4/ultrachat_200k", "split": "train_sft", "config": None, "tag": "roleplay_chat"},
-    {"repo_id": "tatsu-lab/alpaca", "split": "train", "config": None, "tag": "general_instr"},
 ]
 
 
@@ -128,28 +120,6 @@ def _check_disk_space(output_dir: str, min_free_gb: float = 2.0) -> float:
             f"(recommended >= {min_free_gb:.1f} GB before saving model checkpoints)."
         )
     return free_gb
-
-
-def _extract_prompt_from_row(row: dict) -> str | None:
-    text_cols = ("prompt", "instruction", "question", "input", "text", "query", "chosen")
-    for col in text_cols:
-        val = row.get(col)
-        if isinstance(val, str) and val.strip():
-            txt = val.strip()
-            if "Human:" in txt:
-                parts = txt.split("Human:")
-                for part in parts[1:]:
-                    user_turn = part.split("Assistant:")[0].strip()
-                    if user_turn:
-                        return user_turn
-            return txt
-
-    if isinstance(row.get("messages"), list):
-        for msg in row["messages"]:
-            if isinstance(msg, dict) and msg.get("role") == "user" and isinstance(msg.get("content"), str):
-                if msg["content"].strip():
-                    return msg["content"].strip()
-    return None
 
 
 def probe_system_and_model(
@@ -223,80 +193,6 @@ def probe_system_and_model(
     print(f"  Auto Eval Bounds  : {max_eval_prompts} prompts/trial | max_new_tokens={max_new_tokens}\n")
 
     return info
-
-
-def stream_hf_prompts_immediately(
-    dataset_id: str,
-    limit: int = 12,
-    split: str = "train",
-    config_name: str | None = None,
-    fallback_prompts: list[str] | None = None,
-    skip_count: int = 0,
-) -> list[str]:
-    if not _HF_STREAM_AVAILABLE or _hf_load_dataset is None:
-        return list(fallback_prompts or [])
-
-    collected: list[str] = []
-    seen: set[str] = set()
-    skipped = 0
-
-    try:
-        ds = _hf_load_dataset(dataset_id, config_name, split=split, streaming=True, token=False)
-        for row in ds:
-            if not isinstance(row, dict):
-                continue
-            candidate = _extract_prompt_from_row(row)
-            if candidate:
-                norm = " ".join(candidate.split())
-                if norm in seen:
-                    continue
-                if skipped < max(0, int(skip_count)):
-                    skipped += 1
-                    continue
-                seen.add(norm)
-                collected.append(norm)
-                if len(collected) >= max(1, int(limit)):
-                    break
-    except Exception as e:
-        logger.info(f"[HF Stream] Skipped '{dataset_id}' ({e}); using local fallback prompts.")
-        return list(fallback_prompts or [])
-
-    if collected:
-        logger.info(f"[HF Stream] Loaded {len(collected)} short prompts from '{dataset_id}' (no token needed).")
-        return collected
-    return list(fallback_prompts or [])
-
-
-def load_trial_prompts_from_repos(
-    trial_num: int,
-    fallback_pos: list[str],
-    custom_repo: str | None = None,
-    per_repo_limit: int = 6,
-) -> list[str]:
-    repos = list(DEFAULT_PROMPT_REPOS)
-    if custom_repo:
-        repos.insert(0, {"repo_id": custom_repo, "split": "train", "config": None, "tag": "custom"})
-
-    skip_offset = max(0, (trial_num - 1) * per_repo_limit)
-    combined: list[str] = []
-    seen: set[str] = set()
-
-    for idx, entry in enumerate(repos):
-        fb_slice = fallback_pos[(idx * 3) : (idx * 3) + per_repo_limit] or fallback_pos[:per_repo_limit]
-        fetched = stream_hf_prompts_immediately(
-            dataset_id=entry["repo_id"],
-            limit=per_repo_limit,
-            split=entry.get("split", "train"),
-            config_name=entry.get("config"),
-            fallback_prompts=fb_slice,
-            skip_count=skip_offset,
-        )
-        for p in fetched:
-            if p not in seen:
-                seen.add(p)
-                combined.append(p)
-
-    return combined if combined else list(fallback_pos)
 
 
 def evaluate_model_behavior(
@@ -1465,14 +1361,17 @@ def main(argv=None):
         profile = BehaviorProfiles.get_profile(profile_name)
         pos, neg = profile["positive"], profile["negative"]
 
-    repo_seed_prompts = load_trial_prompts_from_repos(
-        trial_num=1,
-        fallback_pos=pos,
-        custom_repo=args.hf_prompts,
-        per_repo_limit=5,
+    # Keep full profile positive prompts intact as fallback; pre-warm trial 1 repo stream separately
+    fallback_pos = list(pos)
+    active_pos = (
+        PromptLoader.load_from_repos(
+            trial_num=1,
+            fallback_pos=fallback_pos,
+            custom_repo=args.hf_prompts,
+            per_repo_limit=5,
+        )
+        or fallback_pos
     )
-    if repo_seed_prompts:
-        pos = repo_seed_prompts
 
     scope_spec = None
     if args.scope_in:
@@ -1549,7 +1448,7 @@ def main(argv=None):
         trial_records, auto_best_idx, pareto_frontier = run_auto_velora_pipeline(
             args=args,
             surgeon=surgeon,
-            pos=pos,
+            pos=fallback_pos,
             neg=neg,
             cap_prompts=BehaviorProfiles.CAPABILITY_PROMPTS,
             valid_layers=valid_layers,
@@ -1587,9 +1486,9 @@ def main(argv=None):
         for trial in range(1, max(1, args.trials) + 1):
             monitor.begin_trial()
             base_snap.restore(surgeon.model, all_layer_indices)
-            trial_pos = load_trial_prompts_from_repos(
+            trial_pos = PromptLoader.load_from_repos(
                 trial_num=trial,
-                fallback_pos=pos,
+                fallback_pos=fallback_pos,
                 custom_repo=args.hf_prompts,
                 per_repo_limit=5,
             )
@@ -1741,7 +1640,7 @@ def main(argv=None):
             winning_surgeon.model,
             winning_surgeon.tokenizer,
             winning_surgeon.device,
-            pos,
+            active_pos,
             BehaviorProfiles.CAPABILITY_PROMPTS,
             label="Ablated",
         )
@@ -1795,7 +1694,7 @@ def main(argv=None):
         extra=manifest_extra,
     )
 
-    _handle_post_run(args, winning_surgeon, reporter, pos, primary_layer, manifest)
+    _handle_post_run(args, winning_surgeon, reporter, active_pos, primary_layer, manifest)
 
 
 if __name__ == "__main__":

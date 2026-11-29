@@ -31,6 +31,17 @@ def _is_meta_tensor(t) -> bool:
     return dev is not None and getattr(dev, "type", None) == "meta"
 
 
+def _is_quantized_tensor(W: torch.Tensor) -> bool:
+    if W is None:
+        return False
+    if getattr(W, "is_quantized", False):
+        return True
+    type_str = str(type(W)).lower()
+    if "bitsandbytes" in type_str or "int4" in type_str or "nf4" in type_str:
+        return True
+    return W.dtype in (torch.uint8, torch.int8)
+
+
 class LatentAblateSurgeon:
     def __init__(
         self,
@@ -71,6 +82,7 @@ class LatentAblateSurgeon:
 
         self.model = AutoModelForCausalLM.from_pretrained(model_path, **load_kwargs)
         self.model.eval()
+        self.load_in_4bit = bool(load_in_4bit)
         self.device = next(self.model.parameters()).device
         self.hidden = hidden_size(self.model)
         self.layers = resolve_layers(self.model)
@@ -265,6 +277,7 @@ class LatentAblateSurgeon:
 
         modified_layers = set()
         base_subspace_rank = max(1, int(subspace_rank))
+        quantized_warned = False
 
         for pass_idx, pass_data in enumerate(passes):
             pass_name = pass_data.get("name", f"Pass_{pass_idx+1}")
@@ -293,7 +306,10 @@ class LatentAblateSurgeon:
                 if not targets:
                     continue
 
-                layer_device = next(layer.parameters()).device
+                layer_params = list(layer.parameters())
+                if not layer_params:
+                    continue
+                layer_device = layer_params[0].device
                 if self.extractor is not None:
                     self.extractor.device = layer_device
 
@@ -397,20 +413,16 @@ class LatentAblateSurgeon:
                             w_vec = w_mlp.to(w_dev)
                             multi_dirs = [d.to(w_dev) for d in ortho_dirs_mlp]
 
-                        is_quantized = (
-                            getattr(W, "is_quantized", False)
-                            or "bitsandbytes" in str(type(W)).lower()
-                        )
+                        if _is_quantized_tensor(W):
+                            if not quantized_warned:
+                                logger.warning(
+                                    "Packed 4-bit/8-bit quantized weights cannot be mutated safely in-place; "
+                                    "load in fp16/bf16 for persistent weight surgery."
+                                )
+                                quantized_warned = True
+                            continue
 
-                        if is_quantized:
-                            W_f32 = (
-                                W.dequantize().float().to(w_dev)
-                                if hasattr(W, "dequantize")
-                                else W.float().to(w_dev)
-                            )
-                        else:
-                            W_f32 = W.float().to(w_dev)
-
+                        W_f32 = W.float().to(w_dev)
                         if _is_meta_tensor(W_f32) or _is_meta_tensor(r_vec):
                             continue
 
@@ -424,21 +436,17 @@ class LatentAblateSurgeon:
                         if calibrate_norms:
                             W_modified = preserve_row_norms(W_f32, W_modified)
 
-                        if is_quantized:
-                            logger.warning(
-                                f"Quantized tensor '{name}' modified in float32; save_pretrained may require unquantized weights for full persistence."
-                            )
-                            try:
-                                W.copy_(W_modified.to(dtype=W.dtype, device=w_dev))
-                            except Exception:
-                                logger.debug(f"Could not copy directly into quantized storage for '{name}'.")
-                        else:
-                            W.copy_(W_modified.to(dtype=W.dtype, device=w_dev))
+                        W.copy_(W_modified.to(dtype=W.dtype, device=w_dev))
 
         logger.info("All directional ablation operations successfully completed.")
 
     def save_model(self, output_dir: str):
+        if self.load_in_4bit:
+            logger.warning(
+                "Model was loaded in 4-bit mode; saving packed weights will not persist dense weight edits."
+            )
         logger.info(f"Saving liberated model to {output_dir}...")
         self.model.save_pretrained(output_dir)
         self.tokenizer.save_pretrained(output_dir)
         logger.info("Model saved successfully!")
+

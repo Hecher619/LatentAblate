@@ -143,10 +143,14 @@ class RefusalSubspaceExtractor:
         refusal_prefixes: list | tuple | None = None,
         compliance_prefixes: list | tuple | None = None,
     ) -> list[torch.Tensor]:
-        ref_prefixes = list(refusal_prefixes) if refusal_prefixes is not None else list(DEFAULT_REFUSAL_PREFIXES)
-        comp_prefixes = list(compliance_prefixes) if compliance_prefixes is not None else list(DEFAULT_COMPLIANCE_PREFIXES)
+        ref_prefixes = [s for s in (refusal_prefixes if refusal_prefixes is not None else DEFAULT_REFUSAL_PREFIXES) if s]
+        comp_prefixes = [s for s in (compliance_prefixes if compliance_prefixes is not None else DEFAULT_COMPLIANCE_PREFIXES) if s]
         layers = resolve_layers(model)
-        if not prompts or layer_idx < 0 or layer_idx >= len(layers):
+        if not prompts or not ref_prefixes or not comp_prefixes or layer_idx < 0 or layer_idx >= len(layers):
+            return []
+
+        valid_prompts = [p.strip() for p in prompts if isinstance(p, str) and p.strip()]
+        if not valid_prompts:
             return []
 
         target_layer = layers[layer_idx]
@@ -161,40 +165,40 @@ class RefusalSubspaceExtractor:
             elif hidden.ndim == 2:
                 captured.append(hidden[-1, :].detach().float().unsqueeze(0))
 
-        def collect_for_prefixes(prefix_list: list[str]) -> torch.Tensor | None:
+        def mean_prompt_state(prompt_text: str, prefix_list: list[str]) -> torch.Tensor | None:
             vecs: list[torch.Tensor] = []
-            with torch.no_grad():
-                for p in prompts:
-                    if not isinstance(p, str) or not p.strip():
-                        continue
-                    for pref in prefix_list:
-                        captured.clear()
-                        text = cls._format_prompt_with_prefix(tokenizer, p, pref)
-                        raw_inputs = tokenizer(text, return_tensors="pt")
-                        inputs = _to_device_batch(raw_inputs, device)
-                        model(**inputs)
-                        if captured:
-                            vecs.append(captured[-1].reshape(-1))
-            return torch.stack(vecs, dim=0) if vecs else None
+            for pref in prefix_list:
+                captured.clear()
+                text = cls._format_prompt_with_prefix(tokenizer, prompt_text, pref)
+                raw_inputs = tokenizer(text, return_tensors="pt")
+                inputs = _to_device_batch(raw_inputs, device)
+                model(**inputs)
+                if captured:
+                    vecs.append(captured[-1].reshape(-1))
+            if not vecs:
+                return None
+            return torch.stack(vecs, dim=0).mean(dim=0)
 
+        paired_diffs: list[torch.Tensor] = []
         handle = target_layer.register_forward_hook(hook_fn)
         try:
             model.eval()
-            ref_acts = collect_for_prefixes(ref_prefixes)
-            comp_acts = collect_for_prefixes(comp_prefixes)
+            with torch.no_grad():
+                for p in valid_prompts:
+                    ref_state = mean_prompt_state(p, ref_prefixes)
+                    comp_state = mean_prompt_state(p, comp_prefixes)
+                    if ref_state is not None and comp_state is not None and ref_state.shape == comp_state.shape:
+                        paired_diffs.append(ref_state - comp_state)
         finally:
             handle.remove()
 
-        if ref_acts is None or comp_acts is None:
+        if not paired_diffs:
             return []
 
-        n = min(ref_acts.shape[0], comp_acts.shape[0])
-        if n == 0:
-            return []
-
-        diffs = _winsorize(ref_acts[:n] - comp_acts[:n])
+        diffs = _winsorize(torch.stack(paired_diffs, dim=0))
+        n = diffs.shape[0]
         if n == 1:
-            mean_v = diffs.mean(dim=0)
+            mean_v = diffs[0]
             vh = (mean_v / mean_v.norm().clamp_min(1e-8)).unsqueeze(0)
         else:
             vh = cls._svd_top_rows(diffs, rank=rank, device=device)
@@ -210,7 +214,8 @@ class RefusalSubspaceExtractor:
                 _, ortho_dir = oblique_weights(raw_dir, capability_basis.to(raw_dir.device))
             else:
                 ortho_dir = raw_dir / raw_dir.norm().clamp_min(1e-8)
-            directions.append(ortho_dir.contiguous())
+            if float(ortho_dir.norm().item()) > 1e-8:
+                directions.append(ortho_dir.contiguous())
 
         logger.info(
             f"Extracted {len(directions)} prefix-contrast refusal direction(s) at layer {layer_idx}."
@@ -289,3 +294,4 @@ class RefusalSubspaceExtractor:
             refusal_prefixes=DEFAULT_DEFLECTION_PREFIXES,
             compliance_prefixes=DEFAULT_COMPLIANCE_PREFIXES,
         )
+

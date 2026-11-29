@@ -88,7 +88,6 @@ def orthogonalize_against_basis(
     ortho = d - proj
     norm = ortho.norm()
     if float(norm.item()) <= 1e-6:
-        # Direction is nearly collinear with capability basis; return zero vector so it is not applied.
         return torch.zeros_like(d)
     return ortho / norm.clamp_min(eps)
 
@@ -131,7 +130,7 @@ def select_energy_rank(
         return 1
 
     upper = max(1, min(int(max_rank), int(svals.shape[0])))
-    energies = (svals[:upper] ** 2)
+    energies = svals[:upper] ** 2
     total = float(energies.sum().item())
     if total <= 1e-12:
         return 1
@@ -168,10 +167,14 @@ def conflict_score(
     if b.shape[0] == 0 or b.shape[-1] != r.shape[-1]:
         return 0.0
 
-    q, _ = torch.linalg.qr(b.T, mode="reduced")
+    try:
+        q, _ = torch.linalg.qr(b.T, mode="reduced")
+    except RuntimeError:
+        q, _ = torch.linalg.qr(b.T.cpu(), mode="reduced")
+        q = q.to(r.device)
+
     proj = q @ (q.T @ r)
-    score = float(proj.norm().clamp(0.0, 1.0).item())
-    return score
+    return float(proj.norm().clamp(0.0, 1.0).item())
 
 
 def conflict_scaled_alpha(
@@ -289,21 +292,34 @@ def apply_multi_direction_erasure(
     capability_basis: torch.Tensor | None = None,
     calibrate_norms: bool = True,
 ) -> torch.Tensor:
-    """Sequentially erases a ranked list of directions with geometrically decaying step scale."""
+    """Sequentially erases a ranked, mutually orthogonalized list of directions."""
     if weight is None or _is_meta(weight) or not directions:
         return weight
 
     cur = weight.float().clone()
+    dev = cur.device
     decay = max(0.0, min(1.0, float(decay_per_rank)))
+    applied_axes: list[torch.Tensor] = []
+
     for idx, d in enumerate(directions):
         if d is None or _is_meta(d) or d.numel() == 0:
             continue
+        d_orth = orthogonalize_against_basis(d.to(dev), capability_basis)
+        if float(d_orth.norm().item()) <= 1e-8:
+            continue
+        if applied_axes:
+            prior_stack = torch.stack(applied_axes, dim=0)
+            d_orth = orthogonalize_against_basis(d_orth, prior_stack)
+            if float(d_orth.norm().item()) <= 1e-6:
+                continue
+
+        applied_axes.append(d_orth)
         step_alpha = float(alpha) * (decay ** idx)
         cur = project_out_subspace(
             cur,
-            d,
+            d_orth,
             alpha=step_alpha,
-            capability_basis=capability_basis,
+            capability_basis=None,
             calibrate_norms=False,
         ).float()
 
@@ -329,3 +345,4 @@ def apply_oblivious_erasure(
         capability_basis=cap,
         calibrate_norms=calibrate_norms,
     )
+

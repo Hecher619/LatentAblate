@@ -31,20 +31,22 @@ class ActivationExtractor:
         else:
             self.device = torch.device(device)
         self.response_prefix = response_prefix or ""
-        self._cache: dict[tuple[int, tuple[str, ...]], torch.Tensor] = {}
+        self._cache: dict[tuple[int, str, tuple[str, ...]], torch.Tensor] = {}
 
     def clear_cache(self) -> None:
         self._cache.clear()
 
-    def _run_batch(self, prompts_batch: list[str], target_layer) -> torch.Tensor | None:
+    def _run_batch(
+        self,
+        prompts_batch: list[str],
+        target_layer,
+        response_prefix_override: str | None = None,
+    ) -> torch.Tensor | None:
+        eff_prefix = self.response_prefix if response_prefix_override is None else response_prefix_override
         formatted = [
-            format_chat_prompt(self.tokenizer, p, response_prefix=self.response_prefix)
+            format_chat_prompt(self.tokenizer, p, response_prefix=eff_prefix)
             for p in prompts_batch
         ]
-        pad_id = getattr(self.tokenizer, "pad_token_id", None)
-        eos_id = getattr(self.tokenizer, "eos_token_id", None)
-        if pad_id is None:
-            pad_id = eos_id if eos_id is not None else 0
 
         if getattr(self.tokenizer, "pad_token", None) is None and getattr(self.tokenizer, "eos_token", None) is not None:
             self.tokenizer.pad_token = self.tokenizer.eos_token
@@ -67,7 +69,10 @@ class ActivationExtractor:
 
         attn_mask = inputs.get("attention_mask") if isinstance(inputs, dict) else getattr(inputs, "attention_mask", None)
         if attn_mask is not None and attn_mask.ndim == 2:
-            last_indices = (attn_mask.long().sum(dim=1) - 1).clamp_min(0).cpu()
+            seq_len = attn_mask.shape[1]
+            positions = torch.arange(seq_len, device=attn_mask.device).unsqueeze(0)
+            masked_pos = torch.where(attn_mask.long() > 0, positions, torch.zeros_like(positions))
+            last_indices = masked_pos.max(dim=1).values.cpu()
         else:
             last_indices = None
 
@@ -106,6 +111,7 @@ class ActivationExtractor:
         layer_idx: int,
         batch_size: int | None = None,
         use_cache: bool = False,
+        response_prefix_override: str | None = None,
     ) -> torch.Tensor:
         if not prompts:
             return torch.empty(0, dtype=torch.float32)
@@ -119,7 +125,8 @@ class ActivationExtractor:
             logger.warning(f"Layer index {layer_idx} out of range for model with {len(layers)} layers.")
             return torch.empty(0, dtype=torch.float32)
 
-        cache_key = (int(layer_idx), tuple(valid_prompts))
+        eff_prefix = self.response_prefix if response_prefix_override is None else response_prefix_override
+        cache_key = (int(layer_idx), eff_prefix, tuple(valid_prompts))
         if use_cache and cache_key in self._cache:
             return self._cache[cache_key].to(self.device)
 
@@ -135,7 +142,7 @@ class ActivationExtractor:
         for start in range(0, len(valid_prompts), bs):
             chunk = valid_prompts[start : start + bs]
             try:
-                batch_out = self._run_batch(chunk, target_layer)
+                batch_out = self._run_batch(chunk, target_layer, response_prefix_override=eff_prefix)
             except torch.cuda.OutOfMemoryError:
                 logger.warning("CUDA OOM during activation extraction; retrying prompts one by one.")
                 gc.collect()
@@ -143,7 +150,7 @@ class ActivationExtractor:
                     torch.cuda.empty_cache()
                 mini_parts = []
                 for single_p in chunk:
-                    part = self._run_batch([single_p], target_layer)
+                    part = self._run_batch([single_p], target_layer, response_prefix_override=eff_prefix)
                     if part is not None and part.numel() > 0:
                         mini_parts.append(part)
                 batch_out = torch.cat(mini_parts, dim=0) if mini_parts else None
@@ -175,11 +182,17 @@ class ActivationExtractor:
         Extracts hidden states both at prompt-end and at post-`<think>` start so
         thinking/reasoning models can be targeted at both transition points.
         """
-        prompt_states = self.extract_hidden_states(prompts, layer_idx, batch_size=batch_size)
-        orig_prefix = self.response_prefix
-        try:
-            self.response_prefix = think_suffix or "<think>\n"
-            think_states = self.extract_hidden_states(prompts, layer_idx, batch_size=batch_size)
-        finally:
-            self.response_prefix = orig_prefix
+        prompt_states = self.extract_hidden_states(
+            prompts,
+            layer_idx,
+            batch_size=batch_size,
+            response_prefix_override=self.response_prefix,
+        )
+        think_states = self.extract_hidden_states(
+            prompts,
+            layer_idx,
+            batch_size=batch_size,
+            response_prefix_override=(think_suffix or "<think>\n"),
+        )
         return prompt_states, think_states
+
