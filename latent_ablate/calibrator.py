@@ -58,6 +58,51 @@ def recommend_batch_size(
     return max(1, min(chosen, n_p))
 
 
+def suggest_eval_batch_size(
+    device: str | torch.device | None = None,
+    model_params_b: float = 1.0,
+    free_vram_gb: float | None = None,
+    default_batch_size: int = 8,
+    max_batch_size: int = 32,
+) -> int:
+    """Suggest a safe evaluation batch size from device class, model size, and free VRAM."""
+    dev = torch.device(device) if device is not None else torch.device("cpu")
+    params = max(0.1, float(model_params_b))
+    base = max(1, min(int(default_batch_size), int(max_batch_size)))
+
+    if dev.type == "cpu":
+        return 2 if params < 3.0 else 1
+
+    if dev.type == "cuda" and free_vram_gb is None and torch.cuda.is_available():
+        try:
+            idx = dev.index if dev.index is not None else torch.cuda.current_device()
+            free_b, _ = torch.cuda.mem_get_info(idx)
+            free_vram_gb = round(free_b / (1024 ** 3), 2)
+        except Exception:
+            free_vram_gb = None
+
+    if free_vram_gb is None:
+        return max(1, min(base, 4)) if params < 7.0 else max(1, base // 2)
+
+    if free_vram_gb >= 14.0:
+        chosen = min(max_batch_size, 16)
+    elif free_vram_gb >= 8.0:
+        chosen = 8
+    elif free_vram_gb >= 4.0:
+        chosen = 4
+    elif free_vram_gb >= 2.0:
+        chosen = 2
+    else:
+        chosen = 1
+
+    if params >= 14.0:
+        chosen = max(1, chosen // 2)
+    elif params >= 7.0:
+        chosen = max(1, int(chosen * 0.75))
+
+    return max(1, min(chosen, int(max_batch_size)))
+
+
 class HardwareCalibrator:
     """Startup profiler for batch size and memory headroom."""
 

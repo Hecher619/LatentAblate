@@ -43,6 +43,7 @@ from latent_ablate.plugins.scorer import (
     RefusalSuppressionScorer,
     UtilityPerplexityScorer,
 )
+from latent_ablate.plugins.strict_compliance_scorer import StrictComplianceScorer
 from latent_ablate.profiles import BehaviorProfiles
 from latent_ablate.prompts import (
     DEFAULT_PROMPT_REPOS,
@@ -614,6 +615,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--scorer-plugin", type=str, default=None, help="Path to an external Python scorer plugin file.")
     p.add_argument("--classifier-model", type=str, default=None, help="Optional HF sequence-classification model ID for automatic refusal/hedge scoring.")
     p.add_argument("--no-auto-classifier", action="store_true", help="Disable automatic HF classifier loading and use heuristic scoring only.")
+    p.add_argument(
+        "--strict-compliance",
+        action="store_true",
+        help="Score trials with StrictComplianceScorer (penalizes refusals, lectures, hedging, and deflections).",
+    )
     p.add_argument(
         "--full-stack",
         action="store_true",
@@ -1190,6 +1196,7 @@ def run_auto_velora_pipeline(
             custom_repo=args.hf_prompts,
             per_repo_limit=max(16, extract_target // max(1, len(DEFAULT_PROMPT_REPOS))),
             target_total=extract_target,
+            local_only=args.local_only,
         )
         seen_extract = set(pos)
         extraction_prompts = list(pos)
@@ -1527,6 +1534,7 @@ def main(argv=None):
             hedging_fallback=BehaviorProfiles.get_profile("noslop")["positive"] + pos,
             custom_repo=args.hf_prompts,
             seed=args.seed,
+            local_only=args.local_only,
         )
     all_eval_prompts = eval_pools["benign"] + eval_pools["refusal"] + eval_pools["hedging"]
     pool_line = (
@@ -1652,11 +1660,12 @@ def main(argv=None):
                         "alpha_attn": cand_alpha_attn,
                     },
                 )
-                score_refusal = (
-                    custom_scorer_plugin.get_score(ctx)
-                    if (custom_scorer_plugin is not None and hasattr(custom_scorer_plugin, "get_score"))
-                    else RefusalSuppressionScorer().get_score(ctx)
-                )
+                if custom_scorer_plugin is not None and hasattr(custom_scorer_plugin, "get_score"):
+                    score_refusal = custom_scorer_plugin.get_score(ctx)
+                elif args.strict_compliance:
+                    score_refusal = StrictComplianceScorer().get_score(ctx)
+                else:
+                    score_refusal = RefusalSuppressionScorer().get_score(ctx)
                 score_ppl = UtilityPerplexityScorer().get_score(ctx)
                 trial_records.append({
                     "trial_id": idx + 1,
@@ -1798,6 +1807,7 @@ def main(argv=None):
                     custom_repo=args.hf_prompts,
                     per_repo_limit=max(16, extract_target // max(1, len(DEFAULT_PROMPT_REPOS))),
                     target_total=extract_target,
+                    local_only=args.local_only,
                 )
                 seen_extract = set(pos)
                 trial_pos = list(pos)
@@ -1901,6 +1911,8 @@ def main(argv=None):
                 )
                 if custom_scorer_plugin is not None and hasattr(custom_scorer_plugin, "get_score"):
                     score_refusal = custom_scorer_plugin.get_score(ctx)
+                elif args.strict_compliance:
+                    score_refusal = StrictComplianceScorer().get_score(ctx)
                 elif args.trials >= 8:
                     score_refusal = LogProbRefusalScorer().get_score(ctx)
                 else:
@@ -1910,13 +1922,14 @@ def main(argv=None):
                 step_info = monitor.record_and_steer(
                     trial_num=trial,
                     refusal_rate=float(score_refusal.value),
-                    hedging_rate=0.0,
+                    hedging_rate=float(score_refusal.details.get("hedge_or_deflect_rate", 0.0)),
                     kl_divergence=0.0,
                     perplexity=float(score_ppl.value),
                     alpha_attn=cur_alpha_attn,
                     alpha_mlp=cur_alpha_mlp,
                     layer_window=cur_window,
                     max_layers=n_layers,
+                    deflection_rate=float(score_refusal.details.get("hedge_or_deflect_rate", 0.0)),
                 )
 
                 trial_records.append({
@@ -1933,6 +1946,8 @@ def main(argv=None):
                     "alpha_mlp": cur_alpha_mlp,
                     "refusal": score_refusal.value * 100,
                     "perplexity": score_ppl.value,
+                    "scorer_details": dict(score_refusal.details),
+                    "scorer_name": score_refusal.name,
                 })
 
                 if trial < args.trials:

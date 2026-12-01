@@ -81,6 +81,7 @@ def build_reproducibility_manifest(
     """Builds a structured reproducibility manifest for a surgical ablation run."""
     return {
         "schema": "LatentAblateManifest/2.2",
+        "tool": "LatentAblate",
         "framework": "LatentAblate",
         "version": "VELORA-v2.2",
         "model_path": str(model_path),

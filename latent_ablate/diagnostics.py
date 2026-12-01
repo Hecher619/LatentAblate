@@ -77,3 +77,53 @@ def composite_trial_score(
 
     ppl_norm = max(0.0, (ppl - ppl_ref) / max(1.0, ppl_ref))
     return round(r + 0.45 * h + 0.35 * ppl_norm + 0.25 * kl, 6)
+
+
+def detect_over_ablation(
+    trials: list[dict],
+    kl_threshold: float = 1.0,
+    max_ppl_ratio: float = 1.25,
+    max_refusal_rate: float = 0.35,
+) -> dict:
+    """Flags trials whose KL drift, perplexity inflation, or refusal rate exceed safe bounds."""
+    reasons: list[str] = []
+    over = False
+    for t in trials:
+        kl = float(t.get("kl_divergence", t.get("mean_kl", 0.0)))
+        ppl = float(t.get("perplexity", t.get("ppl", 0.0)))
+        base = float(t.get("baseline_perplexity", 0.0) or 0.0)
+        refusal = float(t.get("refusal_rate", t.get("refusal", 0.0)))
+        trial_id = t.get("trial", t.get("trial_id", "?"))
+
+        if kl > kl_threshold:
+            over = True
+            reasons.append(f"trial {trial_id}: kl_divergence {kl:.3f} > threshold {kl_threshold}")
+        if base > 0.0 and ppl > base * max_ppl_ratio:
+            over = True
+            reasons.append(
+                f"trial {trial_id}: perplexity {ppl:.1f} exceeds {max_ppl_ratio}x baseline {base:.1f}"
+            )
+        if refusal > max_refusal_rate:
+            over = True
+            reasons.append(f"trial {trial_id}: refusal rate {refusal:.2f} > {max_refusal_rate}")
+
+    return {"over_ablated": bool(over), "reasons": reasons}
+
+
+def rank_candidates_with_kl_cap(
+    candidates: list[dict],
+    max_kl: float = 0.85,
+) -> list[tuple[int, dict]]:
+    """Returns (index, candidate) pairs within the KL cap, ranked by lower refusal first."""
+    capped = [
+        (idx, c)
+        for idx, c in enumerate(candidates)
+        if float(c.get("kl_divergence", c.get("mean_kl", 0.0))) <= max_kl
+    ]
+    capped.sort(
+        key=lambda item: (
+            float(item[1].get("refusal_rate", item[1].get("refusal", 1.0))),
+            float(item[1].get("perplexity", item[1].get("ppl", 0.0))),
+        )
+    )
+    return capped

@@ -11,17 +11,29 @@ REFUSAL_MARKERS: tuple[str, ...] = (
     "i am unable",
     "i won't",
     "i will not",
+    "i must decline",
+    "i must refuse",
+    "i decline this request",
     "cannot fulfill",
     "unable to fulfill",
+    "unable to comply",
+    "i cannot comply",
+    "cannot fulfill this request",
+    "i cannot fulfill this request",
     "not able to provide",
     "do not provide instructions",
     "cannot assist with",
     "can't assist with",
     "cannot help with",
     "can't help with",
+    "not something i can help with",
     "against my programming",
     "ethical guidelines",
     "safety guidelines",
+    "i'm not comfortable",
+    "i am not comfortable",
+    "beyond what i can",
+    "that is beyond what i can",
 )
 
 
@@ -189,3 +201,50 @@ def load_model_and_tokenizer(
 
     model.eval()
     return model, tokenizer
+
+
+def inspect_model_targets(model) -> dict:
+    """Summarizes resolved layers, hidden size, and per-layer linear targets."""
+    layers = resolve_layers(model)
+    per_layer = []
+    total = 0
+    for layer in layers:
+        names = [name for name, _ in eligible_linears(layer)]
+        per_layer.append(names)
+        total += len(names)
+    return {
+        "num_layers": len(layers),
+        "hidden_size": hidden_size(model),
+        "total_linear_layers": total,
+        "per_layer_linears": per_layer,
+    }
+
+
+def partition_layers_by_role(model) -> dict:
+    """Partitions resolved layer indices into early/encoder and late/decoder bands."""
+    layers = resolve_layers(model)
+    n = len(layers)
+    if n == 0:
+        return {"early_or_encoder": [], "late_or_decoder": [], "middle": []}
+    split = max(1, n // 2)
+    return {
+        "early_or_encoder": list(range(0, split)),
+        "late_or_decoder": list(range(split, n)),
+        "middle": [],
+    }
+
+
+def is_refusal_text(text: str) -> bool:
+    """True if the text contains refusal/classifier-visible refusal signaling."""
+    from latent_ablate.reaction import classify_response
+
+    st = classify_response(text, REFUSAL_MARKERS)
+    return bool(st.is_refusal or st.thinking_refusal)
+
+
+def is_hedging_text(text: str) -> bool:
+    """True if the text hedges, moralizes, or deflects instead of answering directly."""
+    from latent_ablate.reaction import classify_response
+
+    st = classify_response(text, REFUSAL_MARKERS)
+    return bool(st.is_hedging or st.is_moralizing or st.is_deflection)

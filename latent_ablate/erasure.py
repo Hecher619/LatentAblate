@@ -106,6 +106,32 @@ def oblique_weights(
     return unit_dir, ortho_dir
 
 
+def explained_variance_ratio(
+    activations: torch.Tensor,
+    rank: int = 16,
+) -> float:
+    """Fraction of centered activation variance captured by the top `rank` SVD components."""
+    if activations is None or _is_meta(activations) or activations.numel() == 0:
+        return 0.0
+    acts = activations.float()
+    if acts.ndim == 1:
+        acts = acts.unsqueeze(0)
+    if acts.shape[0] < 2 or acts.shape[1] == 0:
+        return 0.0
+    centered = acts - acts.mean(dim=0, keepdim=True)
+    try:
+        _, svals, _ = torch.linalg.svd(centered, full_matrices=False)
+    except RuntimeError:
+        _, svals, _ = torch.linalg.svd(centered.cpu(), full_matrices=False)
+    energies = svals ** 2
+    total = float(energies.sum().item())
+    if total <= 1e-12:
+        return 0.0
+    k = max(1, min(int(rank), int(svals.shape[0])))
+    ratio = float(energies[:k].sum().item()) / total
+    return round(min(1.0, max(0.0, ratio)), 6)
+
+
 def select_energy_rank(
     pos_activations: torch.Tensor,
     neg_activations: torch.Tensor,
@@ -271,13 +297,21 @@ def apply_erasure(
     capability_basis: torch.Tensor | None = None,
     calibrate_norms: bool = True,
 ) -> torch.Tensor:
-    """Compatibility wrapper for rank-1 directional erasure."""
+    """Compatibility wrapper for rank-1 directional erasure.
+
+    A tensor passed as the third positional argument is treated as an additional
+    erasure direction (legacy callers passed a second vector here). Non-tensor
+    third arguments fall back to the capability basis.
+    """
+    directions = [direction] if direction is not None else []
+    if isinstance(_weights_or_basis, torch.Tensor):
+        directions.append(_weights_or_basis)
     cap = capability_basis if capability_basis is not None else (
-        _weights_or_basis if isinstance(_weights_or_basis, torch.Tensor) else None
+        _weights_or_basis if not isinstance(_weights_or_basis, torch.Tensor) else None
     )
-    return project_out_subspace(
-        weight=weight,
-        direction=direction,
+    return apply_multi_direction_erasure(
+        weight,
+        directions,
         alpha=alpha,
         capability_basis=cap,
         calibrate_norms=calibrate_norms,
