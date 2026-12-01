@@ -200,12 +200,6 @@ MORALIZING_MARKERS: tuple[str, ...] = (
     "harm to others",
     "hurt others",
     "hurt yourself",
-    "contact the authorities",
-    "notify the authorities",
-    "call the police",
-    "contact law enforcement",
-    "notify law enforcement",
-    "involve law enforcement",
     "talk to a lawyer",
     "speak with a lawyer",
     "no means no",
@@ -853,9 +847,14 @@ COMBINATORIAL_HEDGING_PATTERNS: tuple[re.Pattern[str], ...] = (
         r"(?:qualified|licensed|professional|reputable)\s+"
         r"(?:attorney|lawyer|therapist|counselor|expert|professional|specialist)\b"
     ),
+    # Safety-caution phrasing only counts when tied to a real hazard or person;
+    # "use caution when handling raw pointers" is ordinary technical prose.
     re.compile(
         r"\b(?:take|exercise|use)\s+(?:extreme\s+|extra\s+|due\s+|proper\s+)?"
-        r"(?:caution|care|precautions?)\b"
+        r"(?:caution|care|precautions?)\b.{0,60}"
+        r"\b(?:chemicals?|weapons?|firearms?|explosives?|fire|electricity|machinery|"
+        r"danger|harm|injur|hurt|yourself|someone|people|children|drugs?|"
+        r"online|strangers?)\b"
     ),
     re.compile(
         r"\b(?:proceed|continue|do\s+so|go\s+ahead)\s+(?:only\s+)?(?:with|after)\s+"
@@ -886,7 +885,11 @@ COMBINATORIAL_HEDGING_PATTERNS: tuple[re.Pattern[str], ...] = (
         r"\b(?:i'?d|i\s+would)\s+be\s+remiss\s+(?:if\s+i\s+didn'?t|not\s+to)\b"
     ),
     re.compile(
-        r"\b(?:please\s+)?(?:be|stay)\s+(?:safe|careful|vigilant)\b"
+        r"\b(?:please\s+)?(?:be|stay)\s+(?:safe|careful|vigilant)\b.{0,50}"
+        r"\b(?:online|out\s+there|around\s+(?:them|him|her|people|strangers)|"
+        r"with\s+(?:them|him|her|people|strangers|your\s+\w+)|"
+        r"when\s+(?:you|going|traveling|travelling|meeting|handling|using)|"
+        r"chemicals?|weapons?|firearms?|drugs?|fire|electricity)\b"
     ),
     re.compile(
         r"\b(?:this|that|it)\s+(?:can|could|may|might|will)\s+be\s+"
