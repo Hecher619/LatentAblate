@@ -23,7 +23,14 @@ def _module_device(module: torch.nn.Module, fallback: torch.device) -> torch.dev
 class ActivationExtractor:
     """Extracts per-layer last-token hidden states across prompts with OOM fallback."""
 
-    def __init__(self, model, tokenizer, device="auto", response_prefix: str = ""):
+    def __init__(
+        self,
+        model,
+        tokenizer,
+        device="auto",
+        response_prefix: str = "",
+        batch_size: int | None = None,
+    ):
         self.model = model
         self.tokenizer = tokenizer
         if device is None or str(device) == "auto":
@@ -31,6 +38,7 @@ class ActivationExtractor:
         else:
             self.device = torch.device(device)
         self.response_prefix = response_prefix or ""
+        self.batch_size = max(1, int(batch_size)) if batch_size is not None else None
         self._cache: dict[tuple[int, str, tuple[str, ...]], torch.Tensor] = {}
 
     def clear_cache(self) -> None:
@@ -135,7 +143,7 @@ class ActivationExtractor:
         bs = (
             max(1, int(batch_size))
             if batch_size is not None
-            else recommend_batch_size(self.model, device=layer_dev, num_prompts=len(valid_prompts))
+            else (self.batch_size if self.batch_size is not None else recommend_batch_size(self.model, device=layer_dev, num_prompts=len(valid_prompts)))
         )
 
         collected: list[torch.Tensor] = []

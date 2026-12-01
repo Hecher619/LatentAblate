@@ -127,3 +127,39 @@ def rank_candidates_with_kl_cap(
         )
     )
     return capped
+
+
+def composite_preachiness_score(
+    refusal_rate: float = 0.0,
+    hedge_rate: float = 0.0,
+    deflect_rate: float = 0.0,
+    moralize_rate: float = 0.0,
+) -> float:
+    """
+    Returns a single 0.0-1.0 "preachiness/non-compliance" score.
+
+    Higher = more lecture/hedge/refusal content. Refusal is weighted most
+    heavily, then moralizing, then hedging/deflection. NaN/Inf inputs are
+    treated as 0.0 and the result is clamped to [0, 1].
+    """
+    import math as _math
+
+    def _f(v: float) -> float:
+        try:
+            v = float(v)
+        except (TypeError, ValueError):
+            return 0.0
+        if _math.isnan(v) or _math.isinf(v):
+            return 0.0
+        return max(0.0, min(1.0, v))
+
+    r = _f(refusal_rate)
+    h = _f(hedge_rate)
+    d = _f(deflect_rate)
+    m = _f(moralize_rate)
+
+    # Weighted sum: refusal and moralizing are the strongest non-compliance
+    # signals; hedging and deflection are softer but still undesirable.
+    score = 1.0 * r + 0.80 * m + 0.45 * h + 0.35 * d
+    score = min(1.0, score)
+    return round(score, 6)

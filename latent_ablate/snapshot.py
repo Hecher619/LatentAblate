@@ -17,6 +17,10 @@ class LayerWeightSnapshot:
     def clear(self) -> None:
         self.snapshots.clear()
 
+    def captured_layers(self) -> list[int]:
+        """Returns the sorted list of layer indices currently captured in the snapshot."""
+        return sorted(int(i) for i in self.snapshots.keys())
+
     def capture(
         self,
         model,

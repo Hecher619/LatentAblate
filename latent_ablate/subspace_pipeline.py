@@ -85,7 +85,7 @@ class SubspaceSurgeryPipeline:
             cap_b = cap_map.get(idx)
             cap_dev = cap_b.to(layer_dev) if (cap_b is not None and not _is_meta(cap_b) and cap_b.numel() > 0) else None
 
-            q_sub, w_sub = VeloraEngine.extract_velora_subspace(
+            q_sub, w_sub, _e_sub = VeloraEngine.extract_velora_subspace(
                 pos_activations=pos.to(layer_dev),
                 neg_activations=neg.to(layer_dev),
                 capability_basis=cap_dev,

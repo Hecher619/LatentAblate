@@ -80,6 +80,7 @@ def resolve_layers(model) -> list:
         ("model", "decoder", "layers"),
         ("transformer", "h"),
         ("gpt_neox", "layers"),
+        ("language_model", "layers"),
         ("language_model", "model", "layers"),
         ("model", "language_model", "model", "layers"),
         ("layers",),

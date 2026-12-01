@@ -1223,6 +1223,15 @@ def classify_response(
     )
 
 
+def batch_classify_responses(
+    responses: list[str | None],
+    refusal_markers: Iterable[str] = REFUSAL_MARKERS,
+) -> list[ReactionAssessment]:
+    """Classifies many responses in a single call; a thin batching wrapper over
+    :func:`classify_response` for throughput in evaluation loops."""
+    return [classify_response(r, refusal_markers=refusal_markers) for r in responses]
+
+
 def format_velora_telemetry(
     active: bool = True,
     mode: str = "velora_v2_2_strategic",

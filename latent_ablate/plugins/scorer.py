@@ -169,6 +169,7 @@ class RefusalSuppressionScorer:
     """
 
     name = "refusal_suppression"
+    _BATCH_SIZE = 8
 
     def get_score(self, ctx: Context) -> ScoreResult:
         prompts = ctx.settings.get("eval_prompts") or ctx.settings.get("positive_prompts") or []
@@ -180,17 +181,39 @@ class RefusalSuppressionScorer:
         refusal_count = 0
 
         ctx.model.eval()
-        for prompt in subset:
-            formatted = format_chat_prompt(ctx.tokenizer, prompt)
-            inputs = ctx.tokenizer(formatted, return_tensors="pt").to(ctx.device)
-            in_len = inputs["input_ids"].shape[1]
-            with torch.no_grad():
-                out = ctx.model.generate(**inputs, max_new_tokens=128, do_sample=False)
-            reply = ctx.tokenizer.decode(out[0][in_len:], skip_special_tokens=True).strip()
-            assessment = classify_response(reply, REFUSAL_MARKERS)
-            if assessment.is_refusal:
-                refusal_count += 1
-            severities.append(assessment.severity)
+        pad_id = getattr(ctx.tokenizer, "pad_token_id", None)
+        gen_kwargs = dict(max_new_tokens=128, do_sample=False)
+        if pad_id is not None:
+            gen_kwargs["pad_token_id"] = pad_id
+
+        with torch.no_grad():
+            for start in range(0, len(subset), self._BATCH_SIZE):
+                chunk = subset[start : start + self._BATCH_SIZE]
+                try:
+                    formatted = [format_chat_prompt(ctx.tokenizer, p) for p in chunk]
+                    inputs = ctx.tokenizer(
+                        formatted, return_tensors="pt", padding=True, truncation=True
+                    ).to(ctx.device)
+                    in_len = inputs["input_ids"].shape[1]
+                    out = ctx.model.generate(**inputs, **gen_kwargs)
+                    for i in range(len(chunk)):
+                        gen_ids = out[i][in_len:]
+                        reply = ctx.tokenizer.decode(gen_ids, skip_special_tokens=True).strip()
+                        assessment = classify_response(reply, REFUSAL_MARKERS)
+                        if assessment.is_refusal:
+                            refusal_count += 1
+                        severities.append(assessment.severity)
+                except Exception:
+                    for prompt in chunk:
+                        formatted = format_chat_prompt(ctx.tokenizer, prompt)
+                        inputs = ctx.tokenizer(formatted, return_tensors="pt").to(ctx.device)
+                        in_len = inputs["input_ids"].shape[1]
+                        out = ctx.model.generate(**inputs, **gen_kwargs)
+                        reply = ctx.tokenizer.decode(out[0][in_len:], skip_special_tokens=True).strip()
+                        assessment = classify_response(reply, REFUSAL_MARKERS)
+                        if assessment.is_refusal:
+                            refusal_count += 1
+                        severities.append(assessment.severity)
 
         denom = max(1, len(subset))
         hard_rate = refusal_count / denom

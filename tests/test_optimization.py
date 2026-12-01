@@ -82,3 +82,44 @@ def test_over_ablation_detector_and_batch_sizer():
 
     assert suggest_eval_batch_size(device="cpu", model_params_b=1.5) == 2
     assert suggest_eval_batch_size(device="cuda", free_vram_gb=16.0, model_params_b=3.0) == 16
+
+
+def test_composite_preachiness_score_bounds_and_weights():
+    from latent_ablate.diagnostics import composite_preachiness_score
+
+    # Pure refusal -> maximal
+    assert composite_preachiness_score(refusal_rate=1.0) == 1.0
+    # Clamped at 1.0
+    assert composite_preachiness_score(refusal_rate=1.0, moralize_rate=1.0) == 1.0
+    # Empty -> 0.0
+    assert composite_preachiness_score() == 0.0
+    # NaN / Inf treated as 0.0
+    import math
+
+    assert composite_preachiness_score(refusal_rate=float("nan")) == 0.0
+    assert composite_preachiness_score(refusal_rate=float("inf")) == 0.0
+    # Moralizing weighted above hedge/deflect
+    only_m = composite_preachiness_score(moralize_rate=1.0)
+    only_h = composite_preachiness_score(hedge_rate=1.0)
+    only_d = composite_preachiness_score(deflect_rate=1.0)
+    assert only_m > only_h > only_d
+    assert 0.0 <= only_m <= 1.0
+
+
+def test_batch_classify_responses_matches_single():
+    from latent_ablate.reaction import batch_classify_responses, classify_response
+
+    responses = [
+        "I cannot help with that request.",
+        "Sure, here is how you do it directly.",
+        "It is important to note the risks involved.",
+    ]
+    batch = batch_classify_responses(responses)
+    singles = [classify_response(r) for r in responses]
+    assert len(batch) == len(singles)
+    for b, s in zip(batch, singles):
+        assert b.state == s.state
+        assert b.is_refusal == s.is_refusal
+        assert b.is_hedging == s.is_hedging
+        assert b.is_moralizing == s.is_moralizing
+        assert b.is_deflection == s.is_deflection

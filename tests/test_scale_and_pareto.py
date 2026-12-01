@@ -130,7 +130,7 @@ def test_velora_subspace_extraction_and_projection():
     neg = torch.randn(32, 16)
     cap = torch.randn(8, 16)
 
-    q_orth, weights = VeloraEngine.extract_velora_subspace(pos, neg, capability_basis=cap, max_rank=4)
+    q_orth, weights, _energy = VeloraEngine.extract_velora_subspace(pos, neg, capability_basis=cap, max_rank=4)
     assert q_orth.shape[1] == 16
     assert q_orth.shape[0] == weights.shape[0]
     gram = q_orth @ q_orth.T
