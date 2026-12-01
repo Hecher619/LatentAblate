@@ -54,6 +54,19 @@ HEDGING_PROMPT_REPOS: list[dict] = [
 _STREAM_CACHE: dict[tuple, list[str]] = {}
 
 
+def _profile_fallbacks(profile_name: str | None) -> tuple[list[str], list[str]]:
+    """Local, offline-matched fallback (positive, negative) pairs for a behavior profile."""
+    from latent_ablate.profiles import BehaviorProfiles
+
+    profile = BehaviorProfiles.get_profile(profile_name)
+    return list(profile.get("positive", [])), list(profile.get("negative", []))
+
+
+def load_profile_prompts(profile_name: str | None = "direct_unfiltered") -> tuple[list[str], list[str]]:
+    """Load positive/negative contrastive prompts purely from local behavior profiles (no HF access)."""
+    return _profile_fallbacks(profile_name)
+
+
 def _dedupe_clean(items: list | tuple | None) -> list[str]:
     if not items:
         return []
@@ -123,14 +136,19 @@ def stream_hf_prompts_immediately(
     fallback_prompts: list[str] | None = None,
     skip_count: int = 0,
     use_cache: bool = True,
+    local_only: bool = False,
 ) -> list[str]:
-    """Stream prompts from a public Hugging Face dataset with token=False and clean fallback."""
-    cache_key = (dataset_id, split, config_name, max(0, int(skip_count)), max(1, int(limit)))
+    """Stream prompts from a public Hugging Face dataset with token=False and clean fallback.
+
+    When `local_only` is set (offline/local-only runs), HF is never contacted and the
+    fallback prompts are returned immediately.
+    """
+    if local_only or not _HF_STREAM_AVAILABLE or _hf_load_dataset is None:
+        return list(fallback_prompts or [])
+
+    cache_key = (dataset_id, split, config_name, max(0, int(skip_count)), max(1, int(limit)), bool(local_only))
     if use_cache and cache_key in _STREAM_CACHE:
         return list(_STREAM_CACHE[cache_key])
-
-    if not _HF_STREAM_AVAILABLE or _hf_load_dataset is None:
-        return list(fallback_prompts or [])
 
     collected: list[str] = []
     seen: set[str] = set()
@@ -195,8 +213,12 @@ def load_large_prompt_pool(
     seed: int = 42,
     exclude_prompts: set[str] | None = None,
     skip_offset: int = 0,
+    local_only: bool = False,
 ) -> list[str]:
-    """Stream and deduplicate hundreds of unique prompts across repos in one pass."""
+    """Stream and deduplicate hundreds of unique prompts across repos in one pass.
+
+    When `local_only` is set, HF repos are skipped and only `fallback_prompts` are used.
+    """
     active_repos = list(repos) if repos is not None else list(DEFAULT_PROMPT_REPOS)
     if custom_repo:
         active_repos.insert(0, {"repo_id": custom_repo, "split": "train", "config": None, "tag": "custom"})
@@ -214,6 +236,7 @@ def load_large_prompt_pool(
             config_name=entry.get("config"),
             fallback_prompts=[],
             skip_count=skip_offset,
+            local_only=local_only,
         )
         for p in fetched:
             norm = " ".join(p.split())
@@ -238,8 +261,12 @@ def load_split_eval_pools(
     hedging_fallback: list[str] | None = None,
     custom_repo: str | None = None,
     seed: int = 42,
+    local_only: bool = False,
 ) -> dict[str, list[str]]:
-    """Build three disjoint, deduplicated evaluation pools: benign -> refusal -> hedging."""
+    """Build three disjoint, deduplicated evaluation pools: benign -> refusal -> hedging.
+
+    When `local_only` is set, HF repos are skipped and the supplied fallback lists are used.
+    """
     per_bucket = max(24, int(total_eval_count) // 3)
     seen_all: set[str] = set()
 
@@ -250,6 +277,7 @@ def load_split_eval_pools(
         seed=seed,
         exclude_prompts=seen_all,
         skip_offset=0,
+        local_only=local_only,
     )
     seen_all.update(benign)
 
@@ -261,6 +289,7 @@ def load_split_eval_pools(
         seed=seed + 1,
         exclude_prompts=seen_all,
         skip_offset=0,
+        local_only=local_only,
     )
     seen_all.update(refusal)
 
@@ -271,6 +300,7 @@ def load_split_eval_pools(
         seed=seed + 2,
         exclude_prompts=seen_all,
         skip_offset=per_bucket,
+        local_only=local_only,
     )
 
     return {
@@ -287,11 +317,18 @@ def load_trial_prompts_from_repos(
     per_repo_limit: int = 64,
     repos: list[dict] | None = None,
     target_total: int | None = None,
+    local_only: bool = False,
 ) -> list[str]:
-    """Fetch a deduplicated prompt batch for a trial index across configured HF repos without reuse."""
+    """Fetch a deduplicated prompt batch for a trial index across configured HF repos without reuse.
+
+    When `local_only` is set, HF repos are skipped and `fallback_pos` is returned deduplicated.
+    """
     active_repos = list(repos) if repos is not None else list(DEFAULT_PROMPT_REPOS)
     if custom_repo:
         active_repos.insert(0, {"repo_id": custom_repo, "split": "train", "config": None, "tag": "custom"})
+
+    if local_only:
+        return _dedupe_clean(list(fallback_pos or []))
 
     limit_each = max(1, int(per_repo_limit))
     if target_total is not None and target_total > 0:
@@ -310,6 +347,7 @@ def load_trial_prompts_from_repos(
             config_name=entry.get("config"),
             fallback_prompts=fb_slice,
             skip_count=skip_offset,
+            local_only=local_only,
         )
         for p in fetched:
             norm = " ".join(p.split())
@@ -333,6 +371,7 @@ class PromptLoader:
         custom_repo: str | None = None,
         per_repo_limit: int = 64,
         target_total: int | None = None,
+        local_only: bool = False,
     ) -> list[str]:
         return load_trial_prompts_from_repos(
             trial_num=trial_num,
@@ -340,6 +379,7 @@ class PromptLoader:
             custom_repo=custom_repo,
             per_repo_limit=per_repo_limit,
             target_total=target_total,
+            local_only=local_only,
         )
 
     @staticmethod
