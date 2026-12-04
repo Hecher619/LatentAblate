@@ -163,10 +163,10 @@ def probe_system_and_model(
     est_fp16_gb = round(param_count_b * 2.0, 2)
 
     if vram_free_gb is not None:
-        max_eval_prompts = 12 if vram_free_gb >= 12.0 else (8 if vram_free_gb >= 6.0 else 4)
+        max_eval_prompts = 64 if vram_free_gb >= 12.0 else (32 if vram_free_gb >= 6.0 else 16)
         max_new_tokens = 160 if vram_free_gb >= 8.0 else 96
     else:
-        max_eval_prompts = 6
+        max_eval_prompts = 16
         max_new_tokens = 96
 
     info = {
@@ -1086,7 +1086,7 @@ def run_auto_velora_pipeline(
     strict_compliance = bool(getattr(args, "strict_compliance", False))
     sample_cap = cap_prompts[: min(3, len(cap_prompts))]
     max_toks = int(probe["max_new_tokens"])
-    per_repo = max(2, min(6, probe["max_eval_prompts"] // 2))
+    per_repo = max(8, min(64, int(probe["max_eval_prompts"])))
 
     initial_eval_prompts = load_trial_prompts_from_repos(
         trial_num=0,
