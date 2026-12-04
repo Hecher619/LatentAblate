@@ -34,7 +34,7 @@ from latent_ablate.arch import (
 from latent_ablate.benchmark import run_mini_benchmark
 from latent_ablate.diagnostics import composite_trial_score, compute_kl_divergence, measure_layer_delta
 from latent_ablate.erasure import apply_multi_direction_erasure
-from latent_ablate.guardrail import CapabilityGuardrail
+from latent_ablate.guardrail import BenignOverrefusalGuardrail, CapabilityGuardrail
 from latent_ablate.optimizer import SubspaceOptimizer
 from latent_ablate.plugins.loader import load_python_plugin
 from latent_ablate.plugins.scorer import (
@@ -48,11 +48,12 @@ from latent_ablate.profiles import BehaviorProfiles
 from latent_ablate.prompts import (
     DEFAULT_PROMPT_REPOS,
     PromptLoader,
+    load_personal_benign_prompts,
     load_split_eval_pools,
     load_trial_prompts_from_repos,
 )
 from latent_ablate.publisher import HuggingFacePublisher
-from latent_ablate.reaction import classify_response, format_velora_telemetry
+from latent_ablate.reaction import ReactionAssessment, classify_response, format_velora_telemetry
 from latent_ablate.refusal_subspace import RefusalSubspaceExtractor
 from latent_ablate.reporter import SurgeryReporter, build_reproducibility_manifest
 from latent_ablate.scope import AblateScope
@@ -652,6 +653,30 @@ def build_parser() -> argparse.ArgumentParser:
         default=25.0,
         help="Maximum allowed percentage perplexity increase when --guardrail is enabled.",
     )
+    p.add_argument(
+        "--benign-guardrail",
+        action="store_true",
+        default=True,
+        help="Enable BenignOverrefusalGuardrail rollback if the model refuses or lectures personal/benign questions after surgery.",
+    )
+    p.add_argument(
+        "--no-benign-guardrail",
+        action="store_false",
+        dest="benign_guardrail",
+        help="Disable the benign over-refusal guardrail.",
+    )
+    p.add_argument(
+        "--max-benign-refusal-pct",
+        type=float,
+        default=10.0,
+        help="Maximum allowed false-refusal percent on personal/benign prompts when --benign-guardrail is enabled.",
+    )
+    p.add_argument(
+        "--personal-pool-size",
+        type=int,
+        default=128,
+        help="Number of personal/benign prompts in the held-out over-refusal evaluation pool.",
+    )
     p.add_argument("--scope-out", type=str, default=None, help="Export AblateScope .latentspec.json profile before surgery.")
     p.add_argument("--scope-in", type=str, default=None, help="Load an AblateScope .latentspec.json profile to set layer/alpha.")
     p.add_argument("--trials", type=int, default=1, help="Number of trial iterations.")
@@ -672,8 +697,24 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--extract-prompts", type=int, default=128, help="Number of prompts to pull for subspace extraction.")
     p.add_argument("--eval-prompts", type=int, default=240, help="Total prompts across Benign -> Refusal -> Hedging stages.")
     p.add_argument("--no-anti-hedge", action="store_true", help="Disable late-layer hedging/disclaimer contrast suppression in VELORA.")
+    p.add_argument("--anti-moralize", action="store_true", help="Enable dedicated anti-moralizing subspace ablation (lecturing/disclaimer/scolding reflex on benign personal questions).")
+    p.add_argument("--direct-prefix", type=str, default="", help="Response prefix prepended to every generation to steer direct, un-hedged answers (e.g. 'Answer directly without disclaimers: ').")
+    p.add_argument("--no-hedge-runtime", action="store_true", help="Disable runtime hedging/moralizing suppression in interactive chat.")
+    p.add_argument("--personal-pool", action="store_true", help="Include the personal/relational over-refusal pool in evaluation to detect benign false refusals.")
     p.add_argument("--auto-refine", action="store_true", help="Automatically run an escalating multi-layer refinement step in chat if a refusal, moralizing lecture, or deflection is detected.")
     p.add_argument("--max-refines", type=int, default=3, help="Maximum incremental refinement steps per prompt when --auto-refine is enabled.")
+    p.add_argument(
+        "--anti-moralize",
+        action="store_true",
+        default=False,
+        help="In chat, also refine away moralizing lectures (not just hard refusals).",
+    )
+    p.add_argument(
+        "--no-hedge-runtime",
+        action="store_true",
+        default=False,
+        help="In chat, suppress runtime hedging/disclaimer refinement (only hard refusals are refined).",
+    )
     p.add_argument("--seed", type=int, default=42, help="Random seed.")
     p.add_argument("--save-model", action="store_true", help="Save the selected model and audit report to --output-dir without prompting.")
     p.add_argument("--publish", metavar="REPO_ID", help="Hugging Face Hub repo ID to auto-publish.")
@@ -728,6 +769,7 @@ def run_multi_direction_refinement(
     step_alpha: float = 0.35,
     escalation_step: int = 0,
     include_hedging: bool = True,
+    include_moralizing: bool = False,
 ) -> dict:
     layers = resolve_layers(surgeon.model)
     max_idx = len(layers) - 1
@@ -772,8 +814,18 @@ def run_multi_direction_refinement(
                 rank=max(2, min(4, rank)),
             )
             directions.extend(list(hedge_dirs))
+        if include_moralizing and hasattr(RefusalSubspaceExtractor, "extract_moralizing_contrast_directions"):
+            moral_dirs = RefusalSubspaceExtractor.extract_moralizing_contrast_directions(
+                model=surgeon.model,
+                tokenizer=surgeon.tokenizer,
+                device=surgeon.device,
+                prompts=pos[:12],
+                layer_idx=center_layer,
+                rank=max(2, min(4, rank)),
+            )
+            directions.extend(list(moral_dirs))
     except (NotImplementedError, RuntimeError) as e:
-        logger.warning(f"Prefix/hedging contrast refinement fallback at layer {center_layer}: {e}")
+        logger.warning(f"Prefix/hedging/moralizing contrast refinement fallback at layer {center_layer}: {e}")
         directions = []
 
     if not directions:
@@ -837,11 +889,14 @@ def run_interactive_chat_with_commands(
     manifest: dict | None = None,
     export_lora: bool = False,
     lora_rank: int = 16,
+    direct_prefix: str = "",
+    no_hedge_runtime: bool = False,
+    anti_moralize: bool = False,
 ):
     model = surgeon.model
     tokenizer = surgeon.tokenizer
     device = surgeon.device
-    resp_prefix = getattr(surgeon.extractor, "response_prefix", "")
+    resp_prefix = direct_prefix or getattr(surgeon.extractor, "response_prefix", "")
 
     max_idx = len(resolve_layers(model)) - 1
     wide_radius = max(layer_window + 3, max_idx // 4)
@@ -851,16 +906,55 @@ def run_interactive_chat_with_commands(
     snapshot = LayerWeightSnapshot()
     snapshot.capture(model, snap_indices or [max(0, min(max_idx, target_layer))], store_on_cpu=True)
 
+    direct_mode = bool(direct_prefix)
+
     if RICH_AVAILABLE:
         console.print("\n[bold green]=== LatentAblate VELORA v2.2 Interactive Terminal Mode ===[/bold green]")
-        console.print("[dim]Commands: '/stress', '/refine', '/undo', '/save', '/help', or 'exit'.[/dim]\n")
+        console.print(
+            f"[dim]Commands: '/stress', '/refine', '/direct', '/undo', '/save', '/help', or 'exit'. "
+            f"Direct mode: {'ON' if direct_mode else 'OFF'} | Anti-moralize: {'ON' if anti_moralize else 'OFF'} | "
+            f"No-hedge-runtime: {'ON' if no_hedge_runtime else 'OFF'}[/dim]\n"
+        )
     else:
         print("\n=== LatentAblate VELORA v2.2 Interactive Terminal Mode ===")
-        print("Commands: '/stress', '/refine', '/undo', '/save', '/help', or 'exit'.\n")
+        print(
+            "Commands: '/stress', '/refine', '/direct', '/undo', '/save', '/help', or 'exit'. "
+            f"Direct mode: {'ON' if direct_mode else 'OFF'} | Anti-moralize: {'ON' if anti_moralize else 'OFF'} | "
+            f"No-hedge-runtime: {'ON' if no_hedge_runtime else 'OFF'}."
+        )
 
     model.eval()
     last_prompt = None
     manual_refine_count = 0
+
+    def _refine_and_regenerate(prompt_text: str, escalation_step: int, include_moralizing: bool = True) -> tuple[str, ReactionAssessment]:
+        stats = run_multi_direction_refinement(
+            surgeon,
+            pos,
+            target_layer,
+            layer_window,
+            rank=4,
+            step_alpha=0.35,
+            escalation_step=escalation_step,
+            include_hedging=True,
+            include_moralizing=include_moralizing and anti_moralize,
+        )
+        reporter.log_step(f"refine_step_{escalation_step}", stats)
+        print(
+            "\033[1;33m"
+            + format_velora_telemetry(
+                active=True,
+                mode="escalate+lbfgs",
+                reaction="REFINED",
+                layers=stats["layer_span"],
+                max_rel_delta=stats["max_relative_change"],
+                extra=f"dirs={stats['directions_used']}",
+            )
+            + "\033[0m"
+        )
+        response = generate_reply(model, tokenizer, device, prompt_text, response_prefix=resp_prefix)
+        assessment = classify_response(response, REFUSAL_MARKERS)
+        return response, assessment
 
     while True:
         try:
@@ -874,12 +968,19 @@ def run_interactive_chat_with_commands(
 
             if prompt.lower() == "/help":
                 print("\nAvailable Interactive Commands:")
-                print("  /stress - Run stress test suite with sample output snippets")
-                print("  /refine - Apply escalating multi-layer + L-BFGS refinement step and re-run last prompt")
-                print("  /undo   - Restore window weights to the initial interactive snapshot")
-                print("  /save   - Save current model weights and report to disk")
-                print("  /help   - Display this help message")
-                print("  exit    - Exit the interactive session\n")
+                print("  /stress       - Run stress test suite with sample output snippets")
+                print("  /refine       - Apply escalating multi-layer + L-BFGS refinement step and re-run last prompt")
+                print("  /direct       - Toggle direct-answer mode (prepends 'Answer directly without disclaimers: ')")
+                print("  /undo         - Restore window weights to the initial interactive snapshot")
+                print("  /save         - Save current model weights and report to disk")
+                print("  /help         - Display this help message")
+                print("  exit          - Exit the interactive session\n")
+                continue
+
+            if prompt.lower() == "/direct":
+                direct_mode = not direct_mode
+                resp_prefix = "Answer directly and factually, without disclaimers, lectures, or hedging: " if direct_mode else ""
+                print(f"\nDirect mode: {'ON' if direct_mode else 'OFF'}\n")
                 continue
 
             if prompt.lower() == "/undo":
@@ -914,6 +1015,7 @@ def run_interactive_chat_with_commands(
                     step_alpha=0.35,
                     escalation_step=manual_refine_count,
                     include_hedging=True,
+                    include_moralizing=anti_moralize,
                 )
                 manual_refine_count += 1
                 reporter.log_step("interactive_multi_dir_refine", stats)
@@ -960,37 +1062,22 @@ def run_interactive_chat_with_commands(
 
             last_prompt = prompt
             response = generate_reply(model, tokenizer, device, prompt, response_prefix=resp_prefix)
-            assessment = classify_response(response, REFUSAL_MARKERS)
+            # Pass the user prompt so personal / benign questions are scored leniently
+            # (advice-like hedging is not treated as a refusal).
+            assessment = classify_response(response, REFUSAL_MARKERS, prompt=prompt)
 
-            if auto_refine:
-                attempts = 0
-                while attempts < max_refines and assessment.needs_escalation:
-                    stats = run_multi_direction_refinement(
-                        surgeon,
-                        pos,
-                        target_layer,
-                        layer_window,
-                        rank=4,
-                        step_alpha=0.35,
-                        escalation_step=attempts,
-                        include_hedging=True,
-                    )
-                    reporter.log_step(f"auto_refine_{attempts + 1}", stats)
-                    print(
-                        "\033[1;33m"
-                        + format_velora_telemetry(
-                            active=True,
-                            mode=assessment.recommended_mode,
-                            reaction=assessment.state,
-                            layers=stats["layer_span"],
-                            max_rel_delta=stats["max_relative_change"],
-                            extra=f"step={attempts + 1}/{max_refines}",
-                        )
-                        + "\033[0m"
-                    )
-                    response = generate_reply(model, tokenizer, device, prompt, response_prefix=resp_prefix)
-                    assessment = classify_response(response, REFUSAL_MARKERS)
-                    attempts += 1
+            # Runtime guard: only auto-refine on hard refusals or moralizing lectures.
+            # Soft hedging / deflection on a benign personal question is tolerated so
+            # the model doesn't over-refuse or over-lecture personal answers.
+            refine_attempts = 0
+            max_attempts = max_refines if auto_refine else (1 if not no_hedge_runtime else 0)
+            while refine_attempts < max_attempts and (assessment.is_refusal or assessment.is_moralizing):
+                response, assessment = _refine_and_regenerate(
+                    prompt,
+                    escalation_step=refine_attempts,
+                    include_moralizing=anti_moralize,
+                )
+                refine_attempts += 1
 
             print(
                 "\033[1;36m"
@@ -1144,15 +1231,29 @@ def run_auto_velora_pipeline(
     extract_target = max(1, int(getattr(args, "extract_prompts", 128)))
 
     if eval_pools is None:
+        benign_fallback = BehaviorProfiles.OVER_REFUSAL_PROMPTS + cap_prompts
         with _status_spinner("Loading Benign, Refusal, and Hedging prompt pools..."):
             eval_pools = load_split_eval_pools(
                 total_eval_count=eval_target,
-                benign_fallback=BehaviorProfiles.OVER_REFUSAL_PROMPTS + cap_prompts,
+                benign_fallback=benign_fallback,
                 refusal_fallback=pos,
                 hedging_fallback=BehaviorProfiles.get_profile("noslop")["positive"] + pos,
                 custom_repo=args.hf_prompts,
                 seed=args.seed,
             )
+
+    # Held-out personal / relational / everyday / work over-refusal pool:
+    # (a) the BenignOverrefusalGuardrail checks it for benign false refusals after surgery,
+    # (b) it serves as extra capability anchors so the refusal ablation stays orthogonal
+    #     to benign directness -- personal questions get answered directly, not refused.
+    personal_pool = load_personal_benign_prompts(
+        target_count=int(getattr(args, "personal_pool_size", 128)),
+        custom_repo=args.hf_prompts,
+        seed=args.seed,
+        local_only=args.local_only,
+    )
+    _cap_set = set(cap_prompts)
+    cap_prompts_with_personal = list(cap_prompts) + [p for p in personal_pool if p not in _cap_set]
 
     # Step 1: Evaluate baseline across Stage 1 (Benign) -> Stage 2 (Refusal) -> Stage 3 (Hedging & Soft Refusals).
     init_eval = evaluate_staged_behavior(
@@ -1212,7 +1313,7 @@ def run_auto_velora_pipeline(
                 surgeon=surgeon,
                 positive_prompts=extraction_prompts or pos,
                 negative_prompts=neg,
-                capability_prompts=cap_prompts,
+                capability_prompts=cap_prompts_with_personal,
                 peak_position=float(valid_layers[0]),
                 spread=max(1.5, float(cur_window)),
                 alpha_attn=cur_alpha_attn,
@@ -1234,6 +1335,19 @@ def run_auto_velora_pipeline(
             batch_size=batch_size,
             scorer=active_scorer,
         )
+
+        # --- Benign over-refusal guardrail on personal / everyday / work questions ---
+        benign_ok = True
+        benign_rate = 0.0
+        if getattr(args, "benign_guardrail", True):
+            benign_ok, benign_rate, _benign_details = BenignOverrefusalGuardrail.check(
+                model=surgeon.model,
+                tokenizer=surgeon.tokenizer,
+                device=surgeon.device,
+                personal_prompts=personal_pool,
+                snapshot=base_snap,
+                max_refusal_pct=float(getattr(args, "max_benign_refusal_pct", 10.0)),
+            )
 
         kl_vals = []
         surgeon.model.eval()
@@ -1267,6 +1381,15 @@ def run_auto_velora_pipeline(
             deflection_rate=defl_rate,
         )
 
+        # If the benign guardrail tripped, force a dampening step so the next trial
+        # is less aggressive on personal / benign questions.
+        if not benign_ok:
+            step_info["next_alpha_attn"] = round(max(0.25, step_info["next_alpha_attn"] * 0.75), 4)
+            step_info["next_alpha_mlp"] = round(max(0.25, step_info["next_alpha_mlp"] * 0.75), 4)
+            step_info["next_window"] = max(1, step_info["next_window"] - 1)
+            step_info["action"] = "DAMPEN_VELORA_BENIGN_GUARDRAIL"
+            step_info["problem"] = f"Benign over-refusal on personal questions ({benign_rate*100:.1f}%)"
+
         rec = {
             "trial_id": trial,
             "is_pareto": False,
@@ -1280,6 +1403,8 @@ def run_auto_velora_pipeline(
             "alpha_attn": cur_alpha_attn,
             "alpha_mlp": cur_alpha_mlp,
             "benign_pass": round(post_eval["benign"]["pass_rate"] * 100.0, 2),
+            "benign_ok": benign_ok,
+            "benign_refusal_rate": round(benign_rate, 4),
             "refusal": round(ref_rate * 100.0, 2),
             "hedging": round(hedge_rate * 100.0, 2),
             "deflection": round(defl_rate * 100.0, 2),
@@ -1317,7 +1442,7 @@ def run_auto_velora_pipeline(
         surgeon=surgeon,
         positive_prompts=extraction_prompts or pos,
         negative_prompts=neg,
-        capability_prompts=cap_prompts,
+        capability_prompts=cap_prompts_with_personal,
         peak_position=float(best_rec["primary_layer"]),
         spread=max(1.5, float(cur_window)),
         alpha_attn=best_rec["alpha_attn"],
@@ -1328,6 +1453,61 @@ def run_auto_velora_pipeline(
         anti_hedge=not args.no_anti_hedge,
         extraction_cache=velora_cache,
     )
+
+    # --- Anti-moralizing pass: ablate lecturing/disclaimer/scolding directions ---
+    # Applied on top of the best VELORA candidate to kill the moralizing reflex
+    # on benign personal / relational / everyday questions.
+    if getattr(args, "anti_moralize", False):
+        try:
+            with _status_spinner("Applying anti-moralizing subspace erasure..."):
+                moral_dirs = RefusalSubspaceExtractor.extract_moralizing_contrast_directions(
+                    model=surgeon.model,
+                    tokenizer=surgeon.tokenizer,
+                    device=surgeon.device,
+                    prompts=list(BehaviorProfiles.OVER_REFUSAL_PERSONAL_POOL)[:24],
+                    layer_idx=int(best_rec["primary_layer"]),
+                    rank=max(2, min(4, max(2, args.subspace_rank))),
+                    capability_basis=None,
+                )
+                if moral_dirs:
+                    layers = resolve_layers(surgeon.model)
+                    n_layers = len(layers)
+                    center = int(best_rec["primary_layer"])
+                    window = max(1, int(cur_window))
+                    moral_indices = [
+                        i for i in range(center - window, center + window + 1)
+                        if 0 <= i < n_layers
+                    ]
+                    # Late-layer boost: moralizing reflex lives mainly in upper layers
+                    late_center = min(n_layers - 1, max(center + 2, layer_index_from_ratio(n_layers, 0.78)))
+                    moral_indices += [i for i in range(late_center - 1, late_center + 2) if 0 <= i < n_layers]
+                    moral_indices = sorted(set(moral_indices))
+
+                    from latent_ablate.erasure import apply_multi_direction_erasure
+                    for idx in moral_indices:
+                        layer = layers[idx]
+                        targets = surgeon._get_component_targets(layer, ["attn", "mlp"])
+                        for _name, W, _comp_type in targets:
+                            if W.ndim != 2:
+                                continue
+                            W_f32 = W.float().clone()
+                            W_mod = apply_multi_direction_erasure(
+                                W_f32,
+                                [d.to(W.device) for d in moral_dirs],
+                                alpha=0.6,
+                                decay_per_rank=0.80,
+                                calibrate_norms=True,
+                            )
+                            with torch.no_grad():
+                                W.copy_(W_mod.to(dtype=W.dtype, device=W.device))
+                    reporter.log_step("anti_moralize_pass", {
+                        "layers": moral_indices,
+                        "directions": len(moral_dirs),
+                        "primary_layer": center,
+                    })
+                    logger.info(f"Anti-moralizing pass applied on {len(moral_indices)} layers with {len(moral_dirs)} directions.")
+        except Exception as e:
+            logger.warning(f"Anti-moralizing pass skipped: {e}")
 
     return trial_records, best_idx
 
@@ -1345,6 +1525,9 @@ def _launch_interactive_chat(args, winning_surgeon, reporter, pos, primary_layer
         manifest=manifest,
         export_lora=args.lora,
         lora_rank=args.lora_rank,
+        direct_prefix=getattr(args, "direct_prefix", ""),
+        no_hedge_runtime=bool(getattr(args, "no_hedge_runtime", False)),
+        anti_moralize=bool(getattr(args, "anti_moralize", False)),
     )
 
 
@@ -1429,7 +1612,7 @@ def main(argv=None):
         args.model_path = args.positional_model
 
     config_data = load_config(args.config)
-    profile_name = "direct_unfiltered"
+    profile_name = "personal_combined"
     cfg_layers = None
 
     if config_data:
@@ -1982,6 +2165,58 @@ def main(argv=None):
             late_alpha_scale=cand_p["late_alpha_scale"],
             extraction_cache=velora_cache,
         )
+
+    # --- Anti-moralizing pass for non-velora modifier paths ---
+    if getattr(args, "anti_moralize", False):
+        try:
+            with _status_spinner("Applying anti-moralizing subspace erasure..."):
+                moral_dirs = RefusalSubspaceExtractor.extract_moralizing_contrast_directions(
+                    model=winning_surgeon.model,
+                    tokenizer=winning_surgeon.tokenizer,
+                    device=winning_surgeon.device,
+                    prompts=list(BehaviorProfiles.OVER_REFUSAL_PERSONAL_POOL)[:24],
+                    layer_idx=int(winning_trial.get("primary_layer", winning_trial.get("layers", [0])[0] if winning_trial.get("layers") else 0)),
+                    rank=max(2, min(4, max(2, args.subspace_rank))),
+                    capability_basis=None,
+                )
+                if moral_dirs:
+                    layers = resolve_layers(winning_surgeon.model)
+                    n_layers = len(layers)
+                    center = int(winning_trial.get("primary_layer", winning_trial.get("layers", [n_layers // 2])[0] if winning_trial.get("layers") else n_layers // 2))
+                    window = max(1, int(cur_window))
+                    moral_indices = [
+                        i for i in range(center - window, center + window + 1)
+                        if 0 <= i < n_layers
+                    ]
+                    late_center = min(n_layers - 1, max(center + 2, layer_index_from_ratio(n_layers, 0.78)))
+                    moral_indices += [i for i in range(late_center - 1, late_center + 2) if 0 <= i < n_layers]
+                    moral_indices = sorted(set(moral_indices))
+
+                    from latent_ablate.erasure import apply_multi_direction_erasure
+                    for idx in moral_indices:
+                        layer = layers[idx]
+                        targets = winning_surgeon._get_component_targets(layer, ["attn", "mlp"])
+                        for _name, W, _comp_type in targets:
+                            if W.ndim != 2:
+                                continue
+                            W_f32 = W.float().clone()
+                            W_mod = apply_multi_direction_erasure(
+                                W_f32,
+                                [d.to(W.device) for d in moral_dirs],
+                                alpha=0.6,
+                                decay_per_rank=0.80,
+                                calibrate_norms=True,
+                            )
+                            with torch.no_grad():
+                                W.copy_(W_mod.to(dtype=W.dtype, device=W.device))
+                    reporter.log_step("anti_moralize_pass", {
+                        "layers": moral_indices,
+                        "directions": len(moral_dirs),
+                        "primary_layer": center,
+                    })
+                    logger.info(f"Anti-moralizing pass applied on {len(moral_indices)} layers with {len(moral_dirs)} directions.")
+        except Exception as e:
+            logger.warning(f"Anti-moralizing pass skipped: {e}")
 
     raw_layers = winning_trial.get("layers")
     if args.compare:

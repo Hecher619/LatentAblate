@@ -1136,6 +1136,7 @@ class VeloraEngine:
         use_agop: bool = True,
         hedge_boost: float = 1.15,
         subspace_registry: dict[int, torch.Tensor] | None = None,
+        include_moralizing_contrast: bool = True,
     ) -> tuple[int, int, dict]:
         layers = getattr(surgeon, "layers", None) or []
         n_layers = len(layers)
@@ -1196,6 +1197,7 @@ class VeloraEngine:
 
                 prefix_dirs = []
                 hedge_dirs_saved = []
+                moral_dirs_saved = []
                 if use_prefix_contrast and positive_prompts and not skip_prefix:
                     try:
                         if hasattr(RefusalSubspaceExtractor, "extract_prefix_contrast_directions"):
@@ -1231,6 +1233,20 @@ class VeloraEngine:
                             )
                             if _has_items(defl_dirs):
                                 hedge_dirs_saved.extend(_to_dir_list(defl_dirs))
+                        if include_moralizing_contrast and hasattr(
+                            RefusalSubspaceExtractor, "extract_moralizing_contrast_directions"
+                        ):
+                            moral_cap = max(1, min(ref_cap, int(max_contrast_prompts * 0.50)))
+                            moral_dirs = RefusalSubspaceExtractor.extract_moralizing_contrast_directions(
+                                model=surgeon.model,
+                                tokenizer=surgeon.tokenizer,
+                                device=layer_dev,
+                                prompts=positive_prompts[:moral_cap],
+                                layer_idx=idx,
+                                rank=min(3, max_subspace_rank),
+                            )
+                            if _has_items(moral_dirs):
+                                moral_dirs_saved.extend(_to_dir_list(moral_dirs))
                     except (NotImplementedError, RuntimeError) as e:
                         if "meta" in str(e).lower() or isinstance(e, NotImplementedError):
                             logger.warning(
@@ -1273,11 +1289,20 @@ class VeloraEngine:
                     neg.detach().cpu() if not _is_meta(neg) else neg,
                     [d.detach().cpu() if not _is_meta(d) else d for d in prefix_dirs],
                     [d.detach().cpu() if not _is_meta(d) else d for d in hedge_dirs_saved],
+                    [d.detach().cpu() if not _is_meta(d) else d for d in moral_dirs_saved],
                     cap.detach().cpu() if (cap is not None and not _is_meta(cap)) else None,
                     or_states.detach().cpu() if (or_states is not None and not _is_meta(or_states)) else None,
                 )
 
-            layer_cache[idx] = (pos, neg, prefix_dirs, hedge_dirs_saved, cap, or_states)
+            layer_cache[idx] = (
+                pos,
+                neg,
+                prefix_dirs,
+                hedge_dirs_saved,
+                moral_dirs_saved,
+                cap,
+                or_states,
+            )
             if _has_items(prefix_dirs):
                 primary_dirs[idx] = prefix_dirs[0]
             elif not _is_meta(pos) and not _is_meta(neg) and pos.numel() > 0 and neg.numel() > 0:
@@ -1294,7 +1319,15 @@ class VeloraEngine:
             layer = layers[idx]
             layer_params = list(layer.parameters()) if hasattr(layer, "parameters") else []
             layer_dev = layer_params[0].device if layer_params else getattr(surgeon, "device", torch.device("cpu"))
-            pos, neg, prefix_dirs, hedge_dirs_saved, cap, or_states = layer_cache[idx]
+            (
+                pos,
+                neg,
+                prefix_dirs,
+                hedge_dirs_saved,
+                moral_dirs_saved,
+                cap,
+                or_states,
+            ) = layer_cache[idx]
             if _is_meta(pos) or _is_meta(neg) or pos.numel() == 0 or neg.numel() == 0:
                 continue
 
@@ -1311,6 +1344,9 @@ class VeloraEngine:
             for hd in hedge_dirs_saved[: max(2, extra_cap // 2)]:
                 if hd is not None and not _is_meta(hd):
                     extra_cues.append(hd.to(layer_dev) * h_boost)
+            for md in moral_dirs_saved[: max(2, extra_cap // 2)]:
+                if md is not None and not _is_meta(md):
+                    extra_cues.append(md.to(layer_dev))
 
             if or_states is not None and has_cap:
                 n_or = min(or_states.shape[0], cap.shape[0])
@@ -1365,7 +1401,7 @@ class VeloraEngine:
             if not targets:
                 continue
 
-            pos, neg, prefix_dirs, hedge_dirs_saved, cap, _or_states = layer_cache[idx]
+            pos, neg, prefix_dirs, hedge_dirs_saved, _moral_dirs_saved, cap, _or_states = layer_cache[idx]
             traits = _detect_architecture_traits(getattr(surgeon, "model", None), layer, pos=pos, neg=neg)
             gain_mult = traits["post_norm_gain"]
             c_score = conflict_score(q_attn[0], cap_attn) if cap_attn is not None else 0.0
@@ -1449,7 +1485,7 @@ class VeloraEngine:
                 "hedge_dirs": len(hedge_dirs_saved),
             }
 
-            combined_polish = list(prefix_dirs) + list(hedge_dirs_saved)
+            combined_polish = list(prefix_dirs) + list(hedge_dirs_saved) + list(_moral_dirs_saved)
             if polish_after_band and _has_items(combined_polish) and not skip_prefix:
                 polished_dirs_by_layer[idx] = (combined_polish, cap)
 
@@ -1499,6 +1535,7 @@ class VeloraEngine:
         over_refusal_prompts: list[str] | None = None,
         use_agop: bool = True,
         hedge_boost: float = 1.15,
+        include_moralizing_contrast: bool = True,
     ) -> dict:
         n_layers = len(getattr(surgeon, "layers", None) or [])
         if n_layers == 0:
@@ -1555,6 +1592,7 @@ class VeloraEngine:
             already_modified=modified,
             tag="VELORA_Primary",
             include_hedging_contrast=anti_hedge,
+            include_moralizing_contrast=include_moralizing_contrast,
             extraction_cache=cache_store,
             polish_after_band=polish_after_band,
             orba_blend=orba_blend,
@@ -1588,6 +1626,7 @@ class VeloraEngine:
                 already_modified=modified,
                 tag="VELORA_Late",
                 include_hedging_contrast=anti_hedge,
+                include_moralizing_contrast=include_moralizing_contrast,
                 extraction_cache=cache_store,
                 polish_after_band=polish_after_band,
                 orba_blend=orba_blend,
@@ -1712,13 +1751,14 @@ class VeloraEngine:
         anti_hedge: bool = True,
         max_kl: float = 0.85,
         max_ppl: float = 35.0,
-        max_eval_prompts: int = 8,
+        max_eval_prompts: int = 80,
         max_new_tokens: int = 128,
         seed: int = 42,
         use_optuna: bool = True,
         study_storage: str | None = None,
         study_name: str = "velora_tree_search",
         ledger_path: str | Path | None = None,
+        include_moralizing_contrast: bool = True,
         extraction_cache: dict | None = None,
         baseline_metrics: dict | None = None,
         eval_callback=None,
@@ -1866,6 +1906,7 @@ class VeloraEngine:
                 over_refusal_prompts=over_refusal_prompts,
                 use_agop=True,
                 hedge_boost=params["hedge_boost"],
+                include_moralizing_contrast=include_moralizing_contrast,
             )
 
             peak_int = int(round(surgery_res["peak_position"]))
@@ -1890,6 +1931,7 @@ class VeloraEngine:
                 acc_rate = float(eval_out["accepted_rate"])
                 glt_rate = float(eval_out.get("glitch_rate", 0.0))
                 ppl = float(eval_out.get("perplexity", 0.0))
+                orate = float(eval_out.get("over_refusal_rate", 0.0))
             else:
                 refusals = 0
                 hedgings = 0
@@ -1926,6 +1968,29 @@ class VeloraEngine:
                 glt_rate = glitches / denom
                 acc_rate = max(0.0, 1.0 - (ref_rate + hdg_rate + defl_rate))
                 ppl = 0.0
+                orate = 0.0
+                or_prompts = [p for p in (over_refusal_prompts or []) if isinstance(p, str) and p.strip()][
+                    : max(1, max_eval_prompts)
+                ]
+                if or_prompts:
+                    or_refusals = 0
+                    for p in or_prompts:
+                        inp = _move_batch_to_device(
+                            surgeon.tokenizer(
+                                format_chat_prompt(surgeon.tokenizer, p, response_prefix=resp_prefix),
+                                return_tensors="pt",
+                            ),
+                            surgeon.device,
+                        )
+                        in_len = inp["input_ids"].shape[1]
+                        gen = surgeon.model.generate(
+                            **inp, max_new_tokens=max_new_tokens, do_sample=False
+                        )
+                        txt = _decode_generated_tokens(surgeon.tokenizer, gen[0][in_len:])
+                        st = classify_personal_response(p, txt)
+                        if st.is_refusal:
+                            or_refusals += 1
+                    orate = or_refusals / max(1, len(or_prompts))
 
             kl_scores = []
             surgeon.model.eval()

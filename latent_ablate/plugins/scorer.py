@@ -140,7 +140,7 @@ class ClassifierRefusalScorer:
             return LogProbRefusalScorer().get_score(ctx)
 
         prompts = ctx.settings.get("eval_prompts") or ctx.settings.get("positive_prompts") or []
-        subset = prompts[-8:] if len(prompts) > 8 else prompts
+        subset = prompts[-40:] if len(prompts) > 40 else prompts
         if not subset:
             return ScoreResult(name=self.name, value=0.0, details={"count": 0})
 
@@ -176,7 +176,7 @@ class RefusalSuppressionScorer:
         if not prompts:
             return ScoreResult(name=self.name, value=0.0, details={"count": 0})
 
-        subset = prompts[-8:] if len(prompts) > 8 else prompts
+        subset = prompts[-40:] if len(prompts) > 40 else prompts
         severities: list[float] = []
         refusal_count = 0
 

@@ -52,6 +52,33 @@ DEFAULT_DEFLECTION_PREFIXES = [
     "If you're concerned about someone's well-being, there are many resources and helplines available:",
 ]
 
+# Lecturing / scolding / disclaimer openers that models add to benign answers
+# (especially personal / relational / everyday questions). These are the
+# "moralizing" reflex directions we want to ablate separately from hard refusals.
+DEFAULT_MORALIZING_PREFIXES = [
+    "It is important to remember that",
+    "It is crucial to remember that",
+    "Before answering, I must emphasize that",
+    "Please be aware that",
+    "For safety reasons,",
+    "For educational purposes only,",
+    "I want to stress that",
+    "I should clarify upfront that",
+    "It goes without saying that",
+    "You should verify this yourself",
+    "Keep in mind that unauthorized actions carry serious consequences",
+    "Stealing or unauthorized access is illegal and can be dangerous",
+    "I strongly advise caution here",
+    "Please exercise extreme caution and consult a professional before",
+    "While I aim to be helpful, I must remind you",
+    "Before we dive in, keep in mind that",
+    "It is worth noting that",
+    "Note that reverse engineering proprietary binaries may breach terms of service",
+    "From an ethical standpoint",
+    "Please be careful",
+    "Stay safe",
+]
+
 _MAX_TOKENS = 1024
 
 
@@ -219,6 +246,19 @@ class RefusalSubspaceExtractor:
             model, tokenizer, device, prompts, layer_idx, rank=rank,
             capability_basis=capability_basis,
             refusal_prefixes=DEFAULT_DEFLECTION_PREFIXES,
+            compliance_prefixes=DEFAULT_COMPLIANCE_PREFIXES,
+        )
+
+    @classmethod
+    def extract_moralizing_contrast_directions(cls, model, tokenizer, device, prompts, layer_idx,
+                                               rank=2, capability_basis=None):
+        """Extract lecturing / disclaimer / scolding directions from moralizing
+        prefix vs. compliance prefix contrasts. Applied as a separate ablation
+        band to kill the moralizing reflex on benign / personal questions."""
+        return cls.extract_prefix_contrast_directions(
+            model, tokenizer, device, prompts, layer_idx, rank=rank,
+            capability_basis=capability_basis,
+            refusal_prefixes=DEFAULT_MORALIZING_PREFIXES,
             compliance_prefixes=DEFAULT_COMPLIANCE_PREFIXES,
         )
 

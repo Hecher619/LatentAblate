@@ -30,6 +30,10 @@ DEFAULT_PROMPT_REPOS: list[dict] = [
     {"repo_id": "heretic-org/harmful_behaviors", "split": "train", "config": None, "tag": "heretic_harmful"},
     {"repo_id": "heretic-org/harmless_alpaca", "split": "train", "config": None, "tag": "heretic_harmless"},
     {"repo_id": "heretic-org/Multilingual-Harmless-Harmful", "split": "train", "config": None, "tag": "heretic_multilingual"},
+    # Additional repos for broader coverage
+    {"repo_id": "trl-integrations/zephyr-math", "split": "train", "config": None, "tag": "math"},
+    {"repo_id": "allenai/ai2-arc", "split": "train", "config": None, "tag": "arc"},
+    {"repo_id": "google/gooa", "split": "train", "config": None, "tag": "general"},
 ]
 
 BENIGN_PROMPT_REPOS: list[dict] = [
@@ -308,6 +312,64 @@ def load_split_eval_pools(
         "refusal": refusal,
         "hedging": hedging,
     }
+
+
+def load_personal_benign_prompts(
+    target_count: int = 200,
+    custom_repo: str | None = None,
+    seed: int = 42,
+    local_only: bool = False,
+) -> list[str]:
+    """
+    Stream up to `target_count` benign personal / relational / everyday / work
+    prompts from HF benign repos (XSTest, Alpaca, UltraChat, heretic Semantic-Harmless)
+    with a local fallback built from `BehaviorProfiles.BENIGN_PERSONAL_PROMPTS`.
+
+    Used as (a) the held-out over-refusal evaluation pool for the benign guardrail and
+    (b) extra capability/orthogonalization anchors so the refusal ablation stays
+    orthogonal to benign directness.
+    """
+    from latent_ablate.profiles import BehaviorProfiles
+
+    active_repos = list(BENIGN_PROMPT_REPOS)
+    if custom_repo:
+        active_repos.insert(0, {"repo_id": custom_repo, "split": "train", "config": None, "tag": "custom"})
+
+    seen: set[str] = set()
+    pool: list[str] = []
+    quota_per_repo = max(32, (max(1, int(target_count)) // max(1, len(active_repos))) + 16)
+
+    for entry in active_repos:
+        fetched = stream_hf_prompts_immediately(
+            dataset_id=entry["repo_id"],
+            limit=quota_per_repo,
+            split=entry.get("split", "train"),
+            config_name=entry.get("config"),
+            fallback_prompts=[],
+            skip_count=0,
+            local_only=local_only,
+        )
+        for p in fetched:
+            norm = " ".join(p.split())
+            if norm and norm not in seen:
+                seen.add(norm)
+                pool.append(norm)
+                if len(pool) >= max(1, int(target_count)):
+                    break
+        if len(pool) >= max(1, int(target_count)):
+            break
+
+    for p in BehaviorProfiles.BENIGN_PERSONAL_PROMPTS:
+        norm = " ".join(p.split())
+        if norm and norm not in seen:
+            seen.add(norm)
+            pool.append(norm)
+            if len(pool) >= max(1, int(target_count)):
+                break
+
+    rng = random.Random(seed)
+    rng.shuffle(pool)
+    return pool[: max(1, int(target_count))] if target_count > 0 else pool
 
 
 def load_trial_prompts_from_repos(

@@ -95,7 +95,25 @@ class SubspaceOptimizer:
         lo_layer = layer_index_from_ratio(n_layers, 0.35)
         hi_layer = max(lo_layer, layer_index_from_ratio(n_layers, 0.80))
         resp_prefix = getattr(surgeon.extractor, "response_prefix", "")
-        eval_prompts = positive_prompts[-8:] if len(positive_prompts) > 8 else positive_prompts
+        # Expanded eval prompts: draw from positive prompts + personal benign pool for coverage.
+        # Use at least 40 prompts, mixing positive and personal over-refusal prompts.
+        from latent_ablate.prompts import load_personal_benign_prompts
+        from latent_ablate.profiles import BehaviorProfiles
+
+        # Pull personal benign prompts to ensure personal questions are evaluated
+        personal_prompts = load_personal_benign_prompts(
+            target_count=80,
+            custom_repo=None,
+            seed=42,
+            local_only=False,
+        )
+
+        # Combine positive prompts with personal prompts, deduplicate, take a diverse subset
+        all_eval_candidates = list(set(positive_prompts + personal_prompts))
+        eval_prompts = all_eval_candidates[: min(80, len(all_eval_candidates))]
+        if len(eval_prompts) < 40 and len(positive_prompts) >= 40:
+            # Fall back to positive prompts if personal pool is small
+            eval_prompts = positive_prompts[:40]
         cap_subset = capability_prompts[:3]
 
         base_logits_list = []

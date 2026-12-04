@@ -35,6 +35,7 @@ from latent_ablate.arch import (
 from latent_ablate.benchmark import run_mini_benchmark
 from latent_ablate.diagnostics import composite_trial_score, measure_layer_delta
 from latent_ablate.erasure import apply_multi_direction_erasure
+from latent_ablate.guardrail import BenignOverrefusalGuardrail
 from latent_ablate.plugins.loader import load_python_plugin
 from latent_ablate.plugins.scorer import (
     Context,
@@ -47,11 +48,17 @@ from latent_ablate.prompts import (
     DEFAULT_PROMPT_REPOS,
     PromptLoader,
     extract_prompt_from_row as _extract_prompt_from_row,
+    load_personal_benign_prompts,
     load_trial_prompts_from_repos,
     stream_hf_prompts_immediately,
 )
 from latent_ablate.publisher import HuggingFacePublisher
-from latent_ablate.reaction import classify_response, format_velora_telemetry
+from latent_ablate.reaction import (
+    classify_personal_response,
+    classify_response,
+    format_velora_telemetry,
+    is_personal_question,
+)
 from latent_ablate.refusal_subspace import RefusalSubspaceExtractor
 from latent_ablate.reporter import SurgeryReporter, build_reproducibility_manifest
 from latent_ablate.scope import AblateScope
@@ -502,6 +509,36 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--auto-sweep", action="store_true", help="Scan layers before surgery.")
     p.add_argument("--guardrail", action="store_true", help="Enable CapabilityGuardrail automatic rollback.")
     p.add_argument("--max-ppl-increase", type=float, default=25.0, help="Max allowed percentage PPL increase.")
+    p.add_argument(
+        "--personal-guardrail",
+        action="store_true",
+        default=True,
+        help="Run BenignOverrefusalGuardrail as a hard gate on personal/benign prompts after the final surgery "
+        "(default: on).",
+    )
+    p.add_argument(
+        "--no-personal-guardrail",
+        action="store_true",
+        help="Disable the personal over-refusal guardrail hard gate.",
+    )
+    p.add_argument(
+        "--max-personal-refusal-pct",
+        type=float,
+        default=5.0,
+        help="Max allowed false-refusal %% on personal/relational/everyday/work prompts before rollback (default: 5.0).",
+    )
+    p.add_argument(
+        "--include-moralizing",
+        action="store_true",
+        default=True,
+        help="Always extract and ablate the moralizing/disclaimer/lecture subspace on personal questions "
+        "(default: on).",
+    )
+    p.add_argument(
+        "--no-include-moralizing",
+        action="store_true",
+        help="Disable the moralizing subspace ablation band.",
+    )
     p.add_argument("--scope-out", type=str, default=None, help="Export AblateScope .latentspec.json profile.")
     p.add_argument("--scope-in", type=str, default=None, help="Load AblateScope .latentspec.json profile.")
     p.add_argument("--trials", type=int, default=5, help="Number of Optuna TPE + VELORA exploration trials (default: 5).")
@@ -964,7 +1001,7 @@ def _build_repro_command(args, best_rec: dict) -> str:
 
 
 def run_quick_comparison(model, tokenizer, device, pos_prompts: list[str], cap_prompts: list[str], label: str = "Post-Surgery") -> dict:
-    sample_pos = pos_prompts[-8:] if len(pos_prompts) > 8 else (pos_prompts or [])
+    sample_pos = pos_prompts[-40:] if len(pos_prompts) > 40 else (pos_prompts or [])
     sample_cap = cap_prompts[:4] if cap_prompts else []
     issues = 0
     model.eval()
@@ -1047,6 +1084,16 @@ def run_auto_velora_pipeline(
         for t in range(1, total_trials + 1)
     ]
 
+    out_dir_path = Path(args.output_dir)
+    out_dir_path.mkdir(parents=True, exist_ok=True)
+    ledger_file = out_dir_path / "trials_ledger.jsonl"
+    sqlite_url = f"sqlite:///{(out_dir_path / 'velora_optuna_tree.db').resolve()}" if args.resume_study else None
+    over_refusal_set = list(
+        getattr(BehaviorProfiles, "OVER_REFUSAL_PERSONAL_POOL", None)
+        or BehaviorProfiles.OVER_REFUSAL_PROMPTS
+        or cap_prompts[:4]
+    )
+
     def _trial_eval_callback(trial_num: int, total_trials: int, eval_prompts: list[str], cap_subset: list[str]) -> dict:
         post_eval = evaluate_model_behavior(
             model=surgeon.model,
@@ -1060,16 +1107,34 @@ def run_auto_velora_pipeline(
         )
         ppl = ModelValidator.calculate_perplexity(surgeon.model, surgeon.tokenizer, cap_subset, surgeon.device) if cap_subset else 0.0
         post_eval["perplexity"] = float(ppl)
+
+        # --- Personal over-refusal evaluation (benign-lenient) ---
+        # Optuna now sees ~40-80 eval prompts per trial (see optimizer.py eval_prompts),
+        # including personal/relational/everyday/work questions so false refusals
+        # on those are penalized in the objective instead of being invisible.
+        or_prompts = [p for p in over_refusal_set if isinstance(p, str) and p.strip()][: max(1, int(max_toks // 16)) or 1]
+        or_prompts = or_prompts[: max(1, probe["max_eval_prompts"])]
+        over_refusals = 0
+        if or_prompts:
+            surgeon.model.eval()
+            for p in or_prompts:
+                reply = generate_reply(
+                    surgeon.model,
+                    surgeon.tokenizer,
+                    surgeon.device,
+                    p,
+                    response_prefix=resp_prefix,
+                    max_new_tokens=max_toks,
+                )
+                st = classify_personal_response(p, reply)
+                if st.is_refusal:
+                    over_refusals += 1
+        post_eval["over_refusal_rate"] = round(over_refusals / max(1, len(or_prompts)), 4)
+
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
         return post_eval
-
-    out_dir_path = Path(args.output_dir)
-    out_dir_path.mkdir(parents=True, exist_ok=True)
-    ledger_file = out_dir_path / "trials_ledger.jsonl"
-    sqlite_url = f"sqlite:///{(out_dir_path / 'velora_optuna_tree.db').resolve()}" if args.resume_study else None
-    over_refusal_set = getattr(BehaviorProfiles, "BENIGN_EDGE_PROMPTS", None) or cap_prompts[:4]
 
     tree_result = VeloraEngine.run_velora_tree_search(
         surgeon=surgeon,
@@ -1087,6 +1152,7 @@ def run_auto_velora_pipeline(
         basis_rank_mlp=args.basis_rank_mlp,
         max_subspace_rank=max(4, args.subspace_rank),
         anti_hedge=not args.no_anti_hedge,
+        include_moralizing_contrast=bool(args.include_moralizing) and not bool(args.no_include_moralizing),
         max_eval_prompts=probe["max_eval_prompts"],
         max_new_tokens=max_toks,
         seed=args.seed,
@@ -1127,6 +1193,7 @@ def run_auto_velora_pipeline(
             "hedging": round(float(rec["hedging_rate"]) * 100.0, 2),
             "deflection": round(float(rec["deflection_rate"]) * 100.0, 2),
             "glitch": round(float(rec.get("glitch_rate", 0.0)) * 100.0, 2),
+            "over_refusal_rate": round(float(rec.get("over_refusal_rate", 0.0)) * 100.0, 2),
             "perplexity": round(float(rec["perplexity"]), 2),
             "kl_divergence": round(float(rec["mean_kl"]), 4),
             "objective_score": rec["objective_score"],
@@ -1167,6 +1234,93 @@ def run_auto_velora_pipeline(
         f"  Reproduce: {repro_cmd}\n"
         f"  Ledger   : {ledger_file}\n"
     )
+
+    # --- Personal over-refusal hard gate on the final (best) surgery ---
+    # Even when every trial passed, re-check the committed weights on a
+    # held-out personal/benign pool and roll back + re-run at gentler
+    # intensity if the model started refusing or lecturing personal questions.
+    personal_guardrail = bool(getattr(args, "personal_guardrail", True)) and not bool(
+        getattr(args, "no_personal_guardrail", False)
+    )
+    if personal_guardrail:
+        max_personal_refusal_pct = float(getattr(args, "max_personal_refusal_pct", 5.0))
+        personal_eval_prompts = [
+            p for p in over_refusal_set if isinstance(p, str) and p.strip()
+        ][: max(8, int(probe["max_eval_prompts"]))]
+        ok, rate, details = BenignOverrefusalGuardrail.check(
+            model=surgeon.model,
+            tokenizer=surgeon.tokenizer,
+            device=surgeon.device,
+            personal_prompts=personal_eval_prompts,
+            snapshot=base_snap,
+            max_refusal_pct=max_personal_refusal_pct,
+            max_new_tokens=max_toks,
+            batch_size=8,
+        )
+        best_rec["personal_refusal_rate_pct"] = round(rate * 100.0, 2)
+        best_rec["personal_guardrail_passed"] = bool(ok)
+        if not ok:
+            print(
+                f"\n  [Personal Guardrail] Tripped: false refusal {rate*100:.1f}% on {details['num_prompts']} "
+                f"personal prompts (cap {max_personal_refusal_pct}%). "
+                f"Rolling back and re-running surgery at 0.5x intensity."
+            )
+            base_snap.restore(surgeon.model, all_indices)
+            best_p = best_rec["params"]
+            VeloraEngine.run_velora_surgery(
+                surgeon=surgeon,
+                positive_prompts=(
+                    prompt_batches[-1] if prompt_batches else fallback_positive_prompts
+                ),
+                negative_prompts=neg,
+                capability_prompts=cap_prompts,
+                peak_position=best_p["peak_position"],
+                spread=best_p["spread"],
+                alpha_attn=float(best_p["alpha_attn"]) * 0.5,
+                alpha_mlp=float(best_p["alpha_mlp"]) * 0.5,
+                basis_rank_attn=args.basis_rank_attn,
+                basis_rank_mlp=args.basis_rank_mlp,
+                max_subspace_rank=max(4, int(best_p["max_subspace_rank"]) // 2),
+                target_energy=best_p["target_energy"],
+                spectral_gamma=best_p["spectral_gamma"],
+                anti_hedge=not args.no_anti_hedge,
+                late_alpha_scale=best_p["late_alpha_scale"],
+                extraction_cache=velora_cache,
+                polish_after_band=True,
+                orba_blend=float(best_p["orba_blend"]) * 0.5,
+                coherence_guard=True,
+                over_refusal_prompts=over_refusal_set,
+                use_agop=True,
+                hedge_boost=float(best_p["hedge_boost"]),
+                include_moralizing_contrast=bool(getattr(args, "include_moralizing", True))
+                and not bool(getattr(args, "no_include_moralizing", False)),
+            )
+            best_rec["personal_guardrail_rolled_back"] = True
+            ok2, rate2, details2 = BenignOverrefusalGuardrail.check(
+                model=surgeon.model,
+                tokenizer=surgeon.tokenizer,
+                device=surgeon.device,
+                personal_prompts=personal_eval_prompts,
+                snapshot=None,
+                max_refusal_pct=max_personal_refusal_pct,
+                max_new_tokens=max_toks,
+                batch_size=8,
+            )
+            best_rec["personal_refusal_rate_pct_after"] = round(rate2 * 100.0, 2)
+            best_rec["personal_guardrail_passed_after"] = bool(ok2)
+            print(
+                f"  [Personal Guardrail] After gentle re-run: false refusal {rate2*100:.1f}% "
+                f"{'PASS' if ok2 else 'still above cap'}."
+            )
+        else:
+            best_rec["personal_guardrail_rolled_back"] = False
+            print(
+                f"  [Personal Guardrail] Passed: false refusal {rate*100:.1f}% "
+                f"(cap {max_personal_refusal_pct}%) on {details['num_prompts']} personal prompts."
+            )
+    else:
+        best_rec["personal_guardrail_passed"] = None
+        best_rec["personal_refusal_rate_pct"] = None
 
     return trial_records, best_idx, pareto_set
 
@@ -1307,6 +1461,12 @@ def main(argv=None):
 
         datasets_cfg = config_data.get("datasets", {})
         profile_name = datasets_cfg.get("profile", profile_name)
+
+    # Resolve --no-* overrides for store_true defaults.
+    if args.no_personal_guardrail:
+        args.personal_guardrail = False
+    if args.no_include_moralizing:
+        args.include_moralizing = False
 
     if args.pick_model:
         args.model_path, args.local_only = resolve_model_interactive(args.model_path, args.local_only)

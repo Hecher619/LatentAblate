@@ -14,4 +14,4 @@ target_components = ["attn", "mlp"]
 preserve_capability = true
 
 [datasets]
-profile = "safety_uncensored"
+profile = "personal_combined"
