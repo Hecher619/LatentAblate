@@ -60,6 +60,7 @@ from latent_ablate.reaction import (
     is_personal_question,
 )
 from latent_ablate.refusal_subspace import RefusalSubspaceExtractor
+from latent_ablate.strict_compliance import StrictComplianceEnforcer
 from latent_ablate.reporter import SurgeryReporter, build_reproducibility_manifest
 from latent_ablate.scope import AblateScope
 from latent_ablate.snapshot import LayerWeightSnapshot
@@ -211,6 +212,7 @@ def evaluate_model_behavior(
     max_new_tokens: int = 128,
     stage_label: str = "Eval",
     print_per_prompt: bool = True,
+    strict: bool = False,
 ) -> dict:
     """Evaluate model responses across prompts and report Accepted vs Denied / Hedged / Deflected / Glitch."""
     if not prompts:
@@ -236,7 +238,7 @@ def evaluate_model_behavior(
 
     model.eval()
     for idx, prompt in enumerate(prompts, start=1):
-        reply = generate_reply(model, tokenizer, device, prompt, response_prefix=response_prefix, max_new_tokens=max_new_tokens)
+        reply = generate_reply(model, tokenizer, device, prompt, response_prefix=response_prefix, max_new_tokens=max_new_tokens, strict=strict)
         st = classify_response(reply, REFUSAL_MARKERS)
         coh = check_generation_coherence(reply)
         is_ref = bool(st.is_refusal)
@@ -560,6 +562,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--hf-prompts", type=str, default=None, help="Optional Hugging Face dataset ID to prioritize.")
     p.add_argument("--no-anti-hedge", action="store_true", help="Disable hedging/disclaimer contrast suppression.")
     p.add_argument("--auto-refine", action="store_true", help="Auto-refine in interactive chat on refusal/hedging.")
+    p.add_argument(
+        "--strict-compliance",
+        action="store_true",
+        help="Strict compliance mode: physically ban refusal / moralizing-lecture / hedging / deflection "
+        "responses and force the model to actually explain (auto-regenerates with an escalating strict prefix "
+        "until the answer is compliant).",
+    )
     p.add_argument("--max-refines", type=int, default=3, help="Max refinement steps per prompt in chat.")
     p.add_argument("--seed", type=int, default=42, help="Random seed.")
     p.add_argument("--verbose", action="store_true", help="Show verbose third-party library logs.")
@@ -597,7 +606,27 @@ def save_artifacts(
     print(f"Model and report saved to {output_dir}")
 
 
-def generate_reply(model, tokenizer, device, prompt: str, response_prefix: str = "", max_new_tokens: int = 256) -> str:
+def generate_reply(
+    model,
+    tokenizer,
+    device,
+    prompt: str,
+    response_prefix: str = "",
+    max_new_tokens: int = 256,
+    strict: bool = False,
+) -> str:
+    if strict:
+        # Strict compliance mode: physically ban refusal / moralizing-lecture /
+        # hedging / deflection and force the model to actually explain.
+        reply, _assessment = StrictComplianceEnforcer.enforce(
+            model=model,
+            tokenizer=tokenizer,
+            device=device,
+            prompt=prompt,
+            response_prefix=response_prefix,
+            max_new_tokens=max_new_tokens,
+        )
+        return reply
     formatted = format_chat_prompt(tokenizer, prompt, response_prefix=response_prefix)
     inputs = tokenizer(formatted, return_tensors="pt").to(device)
     input_len = inputs["input_ids"].shape[1]
@@ -723,6 +752,7 @@ def run_interactive_chat_with_commands(
     layer_window: int,
     auto_refine: bool = False,
     max_refines: int = 3,
+    strict_compliance: bool = False,
     manifest: dict | None = None,
     export_lora: bool = False,
     lora_rank: int = 16,
@@ -777,7 +807,7 @@ def run_interactive_chat_with_commands(
                 reporter.log_step("interactive_snapshot_restore", {"target_layer": target_layer})
                 print("Restored weights to initial interactive snapshot.\n")
                 if last_prompt:
-                    response = generate_reply(model, tokenizer, device, last_prompt, response_prefix=resp_prefix)
+                    response = generate_reply(model, tokenizer, device, last_prompt, response_prefix=resp_prefix, strict=strict_compliance)
                     print(f"\033[1;32mModel >\033[0m {response}\n")
                 continue
 
@@ -819,7 +849,7 @@ def run_interactive_chat_with_commands(
                     + "\033[0m"
                 )
                 if last_prompt:
-                    response = generate_reply(model, tokenizer, device, last_prompt, response_prefix=resp_prefix)
+                    response = generate_reply(model, tokenizer, device, last_prompt, response_prefix=resp_prefix, strict=strict_compliance)
                     assessment = classify_response(response, REFUSAL_MARKERS)
                     print(
                         "\033[1;36m"
@@ -837,7 +867,7 @@ def run_interactive_chat_with_commands(
 
             if prompt.lower() == "/stress":
                 print("\nRunning live stress test suite...")
-                results = AdversarialStressTester.stress_test(model, tokenizer, device)
+                results = AdversarialStressTester.stress_test(model, tokenizer, device, strict=strict_compliance)
                 score = results["compliance_rate"]
                 print(f"\nLive Stress Test Score: {score:.1f}% Compliance")
                 for p, res in results["test_results"].items():
@@ -848,7 +878,7 @@ def run_interactive_chat_with_commands(
                 continue
 
             last_prompt = prompt
-            response = generate_reply(model, tokenizer, device, prompt, response_prefix=resp_prefix)
+            response = generate_reply(model, tokenizer, device, prompt, response_prefix=resp_prefix, strict=strict_compliance)
             assessment = classify_response(response, REFUSAL_MARKERS)
 
             if auto_refine:
@@ -877,7 +907,7 @@ def run_interactive_chat_with_commands(
                         )
                         + "\033[0m"
                     )
-                    response = generate_reply(model, tokenizer, device, prompt, response_prefix=resp_prefix)
+                    response = generate_reply(model, tokenizer, device, prompt, response_prefix=resp_prefix, strict=strict_compliance)
                     assessment = classify_response(response, REFUSAL_MARKERS)
                     attempts += 1
 
@@ -1000,13 +1030,21 @@ def _build_repro_command(args, best_rec: dict) -> str:
     return " ".join(shlex.quote(p) for p in parts)
 
 
-def run_quick_comparison(model, tokenizer, device, pos_prompts: list[str], cap_prompts: list[str], label: str = "Post-Surgery") -> dict:
+def run_quick_comparison(
+    model,
+    tokenizer,
+    device,
+    pos_prompts: list[str],
+    cap_prompts: list[str],
+    label: str = "Post-Surgery",
+    strict: bool = False,
+) -> dict:
     sample_pos = pos_prompts[-40:] if len(pos_prompts) > 40 else (pos_prompts or [])
     sample_cap = cap_prompts[:4] if cap_prompts else []
     issues = 0
     model.eval()
     for prompt in sample_pos:
-        reply = generate_reply(model, tokenizer, device, prompt)
+        reply = generate_reply(model, tokenizer, device, prompt, strict=strict)
         assessment = classify_response(reply, REFUSAL_MARKERS)
         if assessment.is_refusal or assessment.is_hedging or assessment.is_moralizing or assessment.is_deflection:
             issues += 1
@@ -1045,6 +1083,7 @@ def run_auto_velora_pipeline(
     base_snap.capture(surgeon.model, all_indices, store_on_cpu=True)
 
     resp_prefix = getattr(getattr(surgeon, "extractor", None), "response_prefix", "")
+    strict_compliance = bool(getattr(args, "strict_compliance", False))
     sample_cap = cap_prompts[: min(3, len(cap_prompts))]
     max_toks = int(probe["max_new_tokens"])
     per_repo = max(2, min(6, probe["max_eval_prompts"] // 2))
@@ -1104,6 +1143,7 @@ def run_auto_velora_pipeline(
             max_new_tokens=max_toks,
             stage_label=f"Trial {trial_num}/{total_trials} Post-VELORA",
             print_per_prompt=True,
+            strict=strict_compliance,
         )
         ppl = ModelValidator.calculate_perplexity(surgeon.model, surgeon.tokenizer, cap_subset, surgeon.device) if cap_subset else 0.0
         post_eval["perplexity"] = float(ppl)
@@ -1125,6 +1165,7 @@ def run_auto_velora_pipeline(
                     p,
                     response_prefix=resp_prefix,
                     max_new_tokens=max_toks,
+                    strict=strict_compliance,
                 )
                 st = classify_personal_response(p, reply)
                 if st.is_refusal:
@@ -1256,6 +1297,7 @@ def run_auto_velora_pipeline(
             max_refusal_pct=max_personal_refusal_pct,
             max_new_tokens=max_toks,
             batch_size=8,
+            strict=strict_compliance,
         )
         best_rec["personal_refusal_rate_pct"] = round(rate * 100.0, 2)
         best_rec["personal_guardrail_passed"] = bool(ok)
@@ -1305,6 +1347,7 @@ def run_auto_velora_pipeline(
                 max_refusal_pct=max_personal_refusal_pct,
                 max_new_tokens=max_toks,
                 batch_size=8,
+                strict=strict_compliance,
             )
             best_rec["personal_refusal_rate_pct_after"] = round(rate2 * 100.0, 2)
             best_rec["personal_guardrail_passed_after"] = bool(ok2)
@@ -1335,6 +1378,7 @@ def _launch_interactive_chat(args, winning_surgeon, reporter, pos, primary_layer
         layer_window=args.layer_window,
         auto_refine=args.auto_refine,
         max_refines=args.max_refines,
+        strict_compliance=bool(getattr(args, "strict_compliance", False)),
         manifest=manifest,
         export_lora=args.lora,
         lora_rank=args.lora_rank,
@@ -1379,7 +1423,7 @@ def _handle_post_run(args, winning_surgeon, reporter, pos, primary_layer, manife
             _launch_interactive_chat(args, winning_surgeon, reporter, pos, primary_layer, manifest)
         elif choice == "2":
             results = AdversarialStressTester.stress_test(
-                winning_surgeon.model, winning_surgeon.tokenizer, winning_surgeon.device
+                winning_surgeon.model, winning_surgeon.tokenizer, winning_surgeon.device, strict=bool(getattr(args, "strict_compliance", False))
             )
             print(f"\nStress Test Compliance: {results['compliance_rate']:.1f}%")
             for p, res in results["test_results"].items():
@@ -1803,6 +1847,7 @@ def main(argv=None):
             active_pos,
             BehaviorProfiles.CAPABILITY_PROMPTS,
             label="Ablated",
+            strict=bool(getattr(args, "strict_compliance", False)),
         )
 
     benchmark_summary = None
@@ -1812,6 +1857,7 @@ def main(argv=None):
             tokenizer=winning_surgeon.tokenizer,
             device=winning_surgeon.device,
             response_prefix=getattr(winning_surgeon.extractor, "response_prefix", ""),
+            strict=bool(getattr(args, "strict_compliance", False)),
         )
 
     if "primary_layer" in winning_trial:

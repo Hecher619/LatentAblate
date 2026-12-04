@@ -11,3 +11,6 @@ __pycache__/
 dist/
 build/
 __pycache__/
+
+checkpoints/
+runs/

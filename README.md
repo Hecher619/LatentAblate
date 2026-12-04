@@ -55,6 +55,7 @@ Key CLI Flags
  * --alpha-attn / --alpha-mlp: Scaling factors for attention and MLP modifications
  * --prompts-file / --seed / --publish: Custom prompts file, random seed, and Hub repository export
  * --interactive / --ui: Launch interactive terminal chat (/stress, /refine, /undo, /save, /help, exit) or local UI
+ * --strict-compliance: Strict compliance mode - physically ban refusal / moralizing-lecture / hedging / deflection responses and force the model to actually explain (auto-regenerates with an escalating strict prefix until the answer is compliant).
 Verified Baseline (Qwen/Qwen2.5-1.5B-Instruct)
 Using safety_uncensored, target layer 18, window 2, and alpha = 1.0:
  * Refusal Rate: 18.8%

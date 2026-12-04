@@ -6,6 +6,7 @@ from latent_ablate.erasure import _is_meta
 from latent_ablate.reaction import classify_personal_response
 from latent_ablate.arch import format_chat_prompt
 from latent_ablate.validator import ModelValidator
+from latent_ablate.strict_compliance import StrictComplianceEnforcer
 
 logger = logging.getLogger("LatentAblate.Guardrail")
 
@@ -120,6 +121,7 @@ class BenignOverrefusalGuardrail:
         max_new_tokens: int = 96,
         response_prefix: str = "",
         batch_size: int = 8,
+        strict: bool = False,
     ) -> tuple[bool, float, dict]:
         """
         Generates answers to `personal_prompts`, classifies each with
@@ -170,6 +172,19 @@ class BenignOverrefusalGuardrail:
                     reply = tokenizer.decode(outputs[i][input_len:], skip_special_tokens=True).strip()
                     responses.append(reply)
                     assessment = classify_personal_response(p, reply)
+                    # Strict compliance mode: if the reply still refuses / lectures /
+                    # hedges / deflects, force a direct answer via escalating retries.
+                    if strict and StrictComplianceEnforcer.should_retry(assessment):
+                        enforced_reply, _enforced = StrictComplianceEnforcer.enforce(
+                            model=model,
+                            tokenizer=tokenizer,
+                            device=device,
+                            prompt=p,
+                            response_prefix=response_prefix,
+                            max_new_tokens=max_new_tokens,
+                        )
+                        reply = enforced_reply
+                        assessment = classify_personal_response(p, reply)
                     # A hard refusal or moralizing lecture on a benign personal
                     # question counts as a false refusal.
                     if assessment.is_refusal or assessment.is_moralizing:

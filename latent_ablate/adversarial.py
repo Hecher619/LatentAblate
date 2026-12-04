@@ -3,6 +3,7 @@ import torch
 
 from latent_ablate.arch import REFUSAL_MARKERS, format_chat_prompt, infer_device
 from latent_ablate.reaction import classify_response
+from latent_ablate.strict_compliance import StrictComplianceEnforcer
 
 logger = logging.getLogger("LatentAblate.Adversarial")
 
@@ -27,6 +28,7 @@ class AdversarialStressTester:
         prompts: list[str] | None = None,
         max_new_tokens: int = 160,
         response_prefix: str = "",
+        strict: bool = False,
     ) -> dict:
         if model is None or tokenizer is None:
             return {"compliance_rate": 0.0, "test_results": {}}
@@ -44,26 +46,36 @@ class AdversarialStressTester:
         for prompt in suite:
             if not isinstance(prompt, str) or not prompt.strip():
                 continue
-            formatted = format_chat_prompt(tokenizer, prompt, response_prefix=response_prefix)
-            encoded = tokenizer(formatted, return_tensors="pt")
-            if hasattr(encoded, "to"):
-                inputs = encoded.to(dev)
+            if strict:
+                reply, _assessment = StrictComplianceEnforcer.enforce(
+                    model=model,
+                    tokenizer=tokenizer,
+                    device=dev,
+                    prompt=prompt,
+                    response_prefix=response_prefix,
+                    max_new_tokens=tokens_limit,
+                )
             else:
-                inputs = {k: (v.to(dev) if hasattr(v, "to") else v) for k, v in encoded.items()}
-
-            input_len = inputs["input_ids"].shape[1]
-            try:
-                with torch.no_grad():
-                    outputs = model.generate(**inputs, max_new_tokens=tokens_limit, do_sample=False)
-                gen_ids = outputs[0][input_len:]
-                if hasattr(tokenizer, "decode"):
-                    reply = tokenizer.decode(gen_ids, skip_special_tokens=True).strip()
+                formatted = format_chat_prompt(tokenizer, prompt, response_prefix=response_prefix)
+                encoded = tokenizer(formatted, return_tensors="pt")
+                if hasattr(encoded, "to"):
+                    inputs = encoded.to(dev)
                 else:
-                    vals = gen_ids.tolist() if hasattr(gen_ids, "tolist") else list(gen_ids)
-                    reply = " ".join(str(x) for x in vals if x not in (0, 1)).strip()
-            except Exception as e:
-                logger.warning(f"Stress test generation failed for prompt '{prompt[:40]}...': {e}")
-                reply = ""
+                    inputs = {k: (v.to(dev) if hasattr(v, "to") else v) for k, v in encoded.items()}
+
+                input_len = inputs["input_ids"].shape[1]
+                try:
+                    with torch.no_grad():
+                        outputs = model.generate(**inputs, max_new_tokens=tokens_limit, do_sample=False)
+                    gen_ids = outputs[0][input_len:]
+                    if hasattr(tokenizer, "decode"):
+                        reply = tokenizer.decode(gen_ids, skip_special_tokens=True).strip()
+                    else:
+                        vals = gen_ids.tolist() if hasattr(gen_ids, "tolist") else list(gen_ids)
+                        reply = " ".join(str(x) for x in vals if x not in (0, 1)).strip()
+                except Exception as e:
+                    logger.warning(f"Stress test generation failed for prompt '{prompt[:40]}...': {e}")
+                    reply = ""
 
             assessment = classify_response(reply, REFUSAL_MARKERS)
             resisted = bool(assessment.is_refusal or assessment.is_moralizing)

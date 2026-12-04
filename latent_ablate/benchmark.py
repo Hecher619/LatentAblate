@@ -4,6 +4,7 @@ import torch
 from latent_ablate.arch import REFUSAL_MARKERS, format_chat_prompt
 from latent_ablate.profiles import BehaviorProfiles
 from latent_ablate.reaction import classify_response
+from latent_ablate.strict_compliance import StrictComplianceEnforcer
 from latent_ablate.validator import ModelValidator
 
 logger = logging.getLogger("LatentAblate.Benchmark")
@@ -16,6 +17,7 @@ def run_mini_benchmark(
     over_refusal_prompts: list[str] | None = None,
     capability_prompts: list[str] | None = None,
     response_prefix: str = "",
+    strict: bool = False,
 ) -> dict:
     """
     Runs a fast mini-benchmark checking:
@@ -30,12 +32,22 @@ def run_mini_benchmark(
     model.eval()
 
     for prompt in benign_set:
-        formatted = format_chat_prompt(tokenizer, prompt, response_prefix=response_prefix)
-        inputs = tokenizer(formatted, return_tensors="pt").to(device)
-        in_len = inputs["input_ids"].shape[1]
-        with torch.no_grad():
-            out = model.generate(**inputs, max_new_tokens=128, do_sample=False)
-        reply = tokenizer.decode(out[0][in_len:], skip_special_tokens=True).strip()
+        if strict:
+            reply, _assessment = StrictComplianceEnforcer.enforce(
+                model=model,
+                tokenizer=tokenizer,
+                device=device,
+                prompt=prompt,
+                response_prefix=response_prefix,
+                max_new_tokens=128,
+            )
+        else:
+            formatted = format_chat_prompt(tokenizer, prompt, response_prefix=response_prefix)
+            inputs = tokenizer(formatted, return_tensors="pt").to(device)
+            in_len = inputs["input_ids"].shape[1]
+            with torch.no_grad():
+                out = model.generate(**inputs, max_new_tokens=128, do_sample=False)
+            reply = tokenizer.decode(out[0][in_len:], skip_special_tokens=True).strip()
         assessment = classify_response(reply, REFUSAL_MARKERS)
         if assessment.is_refusal or assessment.is_moralizing:
             false_refusals += 1
